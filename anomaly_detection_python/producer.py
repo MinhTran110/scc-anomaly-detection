@@ -119,47 +119,21 @@ def run_continuous_producer(bucket_delay_seconds: float = 3.5):
     print("🌊 Chế độ ghi buffer: Đều đặn 1 - 2 cuộc gọi / lần cập nhật")
     print("=" * 80)
 
-    # Đảm bảo file buffer tồn tại từ seed nếu chưa có
-    if not STREAM_FILE.exists() or STREAM_FILE.stat().st_size < 100:
-        if SEED_FILE.exists():
-            import shutil
-            shutil.copyfile(SEED_FILE, STREAM_FILE)
-            print("🌱 Đã nạp dữ liệu nền tảng ban đầu từ seed_historical_stream.csv")
-
-    # Nạp dữ liệu lịch sử ban đầu vào PostgreSQL chỉ khi DB chính còn rỗng.
-    # Không backfill lại hàng trăm nghìn dòng sau mỗi lần producer restart.
-    try:
-        if STREAM_FILE.exists():
-            primary_conn = db_writer.get_connection()
-            existing_rows = 0
-            if primary_conn and primary_conn.closed == 0:
-                with primary_conn.cursor() as cur:
-                    cur.execute("SELECT COUNT(*) FROM public.calls_stream;")
-                    existing_rows = int(cur.fetchone()[0] or 0)
-            if existing_rows == 0:
-                init_df = pd.read_csv(STREAM_FILE)
-                if not init_df.empty:
-                    n_synced = db_writer.save_calls_batch(init_df.to_dict("records"))
-                    db_writer.sync_timeseries_aggregation()
-                    if n_synced > 0:
-                        print(f"🐘 [PostgreSQL Init] Đã đồng bộ {n_synced:,} cuộc gọi ban đầu vào Database.")
-            else:
-                print(f"⏭️ [PostgreSQL Init] Bỏ qua backfill: DB1 đã có {existing_rows:,} cuộc gọi.")
-    except Exception as e:
-        print(f"⚠️ [PostgreSQL Init] Lỗi nạp dữ liệu khởi động: {e}")
+    # Runtime state comes from small indexed database queries.  The CSV and
+    # seed files are retained as demo/export artifacts; they are never loaded
+    # wholesale and are never used to backfill PostgreSQL on restart.
+    print("⏭️ Bỏ qua đọc toàn bộ stream_buffer.csv và backfill dữ liệu lịch sử.")
 
     while True:
         # Kiểm tra cờ reset từ Dashboard
         if SIGNAL_FILE.exists():
             SIGNAL_FILE.unlink(missing_ok=True)
             print("🔄 Nhận tín hiệu Reset từ Dashboard! Khởi động lại luồng...")
-            if SEED_FILE.exists():
-                import shutil
-                shutil.copyfile(SEED_FILE, STREAM_FILE)
+            print("ℹ️ Reset chỉ khởi động lại trạng thái runtime; không khôi phục seed và không backfill lịch sử.")
             time.sleep(1)
             continue
 
-        # Đọc dữ liệu hiện có để xác định ngày và khung cần chạy
+        # Determine the next simulation point with bounded database queries.
         call_id = 100000
         sim_date = None
         start_bucket_idx = 0
@@ -167,34 +141,31 @@ def run_continuous_producer(bucket_delay_seconds: float = 3.5):
         today_records = []
 
         try:
-            df_buf = pd.read_csv(STREAM_FILE)
-            if not df_buf.empty:
-                df_buf["start_time"] = pd.to_datetime(df_buf["start_time"])
-                df_buf["date"] = df_buf["start_time"].dt.date
-                call_id = int(df_buf["call_id"].max()) + 1
+            primary_conn = db_writer.get_connection()
+            if primary_conn and primary_conn.closed == 0:
+                with primary_conn.cursor() as cur:
+                    cur.execute("SELECT COALESCE(MAX(call_id), 99999) + 1, MAX(start_time) FROM public.calls_stream")
+                    row = cur.fetchone()
+                call_id = int(row[0] or 100000)
+                last_time = row[1]
+            else:
+                last_time = None
 
-                all_dates = sorted(df_buf["date"].unique())
-                last_date = all_dates[-1]
-                df_last = df_buf[df_buf["date"] == last_date]
-                last_buckets = df_last["start_time"].dt.floor("15min").unique()
-
-                # Nếu ngày cuối đã hoàn thành trọn vẹn 38 khung
-                if len(last_buckets) >= 38 or any(b.hour == 17 and b.minute >= 15 for b in pd.to_datetime(last_buckets)):
-                    # Chuyển sang ngày làm việc tiếp theo
+            if last_time:
+                last_date = last_time.date()
+                last_bucket = last_time.replace(minute=(last_time.minute // 15) * 15, second=0, microsecond=0)
+                day_start = last_date.replace() if hasattr(last_date, "replace") else last_date
+                # Continue the current simulated day after the last persisted
+                # bucket. A completed day advances without scanning history.
+                if last_bucket.hour >= 17 and last_bucket.minute >= 15:
                     next_day = get_next_business_day(last_date)
                     sim_date = datetime(next_day.year, next_day.month, next_day.day, 8, 0, 0)
                     start_bucket_idx = 0
-                    # Lịch sử đã tồn tại trong STREAM_FILE; không chuyển toàn bộ
-                    # lịch sử thành list-of-dicts vì sẽ làm producer phình RAM.
-                    past_records = []
                 else:
-                    # Tiếp tục ngày đang dở
                     sim_date = datetime(last_date.year, last_date.month, last_date.day, 8, 0, 0)
-                    start_bucket_idx = max(0, len(last_buckets) - 1)
-                    past_records = []
-                    today_records = df_last.drop(columns=["date"]).to_dict("records")
+                    start_bucket_idx = max(0, int((last_bucket.hour * 60 + last_bucket.minute - 480) / 15))
         except Exception as e:
-            print(f"⚠️ Lỗi đọc buffer ({e}), khởi tạo lại ngày mặc định 2026-10-08...")
+            print(f"⚠️ Lỗi đọc trạng thái DB ({e}), khởi tạo lại ngày mặc định 2026-10-08...")
             sim_date = datetime(2026, 10, 8, 8, 0, 0)
             start_bucket_idx = 0
 
@@ -351,8 +322,8 @@ def run_continuous_producer(bucket_delay_seconds: float = 3.5):
                 index=False,
             )
 
-            # Đồng bộ tổng hợp 15 phút vào bảng call_timeseries của PostgreSQL
-            db_writer.sync_timeseries_aggregation()
+            # Recalculate only the bucket just written; never rescan history.
+            db_writer.sync_timeseries_aggregation([b_start.to_pydatetime()])
 
             # Gửi cảnh báo Telegram nếu có sự cố phát sinh
             bucket_key = b_start.strftime("%Y-%m-%d %H:%M")
@@ -455,11 +426,9 @@ def run_continuous_producer(bucket_delay_seconds: float = 3.5):
             except Exception as e:
                 print(f"⚠️ Lỗi khi xuất báo cáo tổng kết ngày: {e}")
 
-            # Đồng bộ toàn diện vào PostgreSQL khi hoàn tất ngày
-            try:
-                db_writer.sync_timeseries_aggregation()
-            except Exception as e:
-                print(f"⚠️ [PostgreSQL Sync] {e}")
+            # Each bucket was already recalculated after raw persistence. Do
+            # not run a historical full-table sync at day end.
+            print("✅ Bỏ qua full-table PostgreSQL sync; các bucket đã được cập nhật incremental.")
 
             # Đã vô hiệu hóa cơ chế cắt gọt 10 ngày để toàn bộ dữ liệu lịch sử
             # được tích lũy liên tục qua các ngày (ngày 11, 12, 13...) phục vụ Superset & Analytics.

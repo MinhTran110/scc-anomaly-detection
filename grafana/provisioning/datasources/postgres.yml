@@ -1,0 +1,21 @@
+apiVersion: 1
+
+datasources:
+  - name: SCC PostgreSQL
+    uid: scc-postgres
+    type: postgres
+    access: proxy
+    url: db:5432
+    user: postgres
+    secureJsonData:
+      password: postgrespassword
+    jsonData:
+      database: scc_calls
+      sslmode: disable
+      postgresVersion: 1600
+      timescaledb: false
+      tlsAuth: false
+      tlsSkipVerify: true
+      timeInterval: 15s
+    isDefault: true
+    editable: true

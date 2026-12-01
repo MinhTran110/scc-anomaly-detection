@@ -1,0 +1,111 @@
+{
+  "annotations": {"list": []},
+  "editable": true,
+  "graphTooltip": 1,
+  "links": [],
+  "panels": [
+    {
+      "type": "stat",
+      "title": "Raw calls",
+      "id": 1,
+      "gridPos": {"h": 4, "w": 6, "x": 0, "y": 0},
+      "datasource": {"type": "postgres", "uid": "scc-postgres"},
+      "targets": [{"format": "table", "rawSql": "SELECT COUNT(*) AS value FROM public.calls_stream", "refId": "A"}],
+      "fieldConfig": {"defaults": {"unit": "short", "color": {"mode": "thresholds"}, "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}]}}}
+    },
+    {
+      "type": "stat",
+      "title": "Latest event",
+      "id": 2,
+      "gridPos": {"h": 4, "w": 6, "x": 6, "y": 0},
+      "datasource": {"type": "postgres", "uid": "scc-postgres"},
+      "targets": [{"format": "table", "rawSql": "SELECT MAX(start_time) AS value FROM public.calls_stream", "refId": "A"}],
+      "fieldConfig": {"defaults": {"unit": "dateTimeAsLocal"}}
+    },
+    {
+      "type": "stat",
+      "title": "Time-series buckets",
+      "id": 3,
+      "gridPos": {"h": 4, "w": 6, "x": 12, "y": 0},
+      "datasource": {"type": "postgres", "uid": "scc-postgres"},
+      "targets": [{"format": "table", "rawSql": "SELECT COUNT(*) AS value FROM public.call_timeseries", "refId": "A"}],
+      "fieldConfig": {"defaults": {"unit": "short"}}
+    },
+    {
+      "type": "stat",
+      "title": "Latest bucket",
+      "id": 4,
+      "gridPos": {"h": 4, "w": 6, "x": 18, "y": 0},
+      "datasource": {"type": "postgres", "uid": "scc-postgres"},
+      "targets": [{"format": "table", "rawSql": "SELECT MAX(bucket_time) AS value FROM public.call_timeseries", "refId": "A"}],
+      "fieldConfig": {"defaults": {"unit": "dateTimeAsLocal"}}
+    },
+    {
+      "type": "timeseries",
+      "title": "Calls and failed calls by 15-minute bucket",
+      "id": 5,
+      "gridPos": {"h": 9, "w": 12, "x": 0, "y": 4},
+      "datasource": {"type": "postgres", "uid": "scc-postgres"},
+      "targets": [{"format": "time_series", "rawSql": "SELECT bucket_time AS time, SUM(calls_total) AS calls_total, SUM(calls_failed) AS calls_failed FROM public.call_timeseries WHERE $__timeFilter(bucket_time) GROUP BY bucket_time ORDER BY bucket_time", "refId": "A"}],
+      "fieldConfig": {"defaults": {"unit": "short", "custom": {"drawStyle": "line", "lineInterpolation": "smooth", "fillOpacity": 10, "showPoints": "auto"}}},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "multi"}}
+    },
+    {
+      "type": "timeseries",
+      "title": "Error rate by 15-minute bucket",
+      "id": 6,
+      "gridPos": {"h": 9, "w": 12, "x": 12, "y": 4},
+      "datasource": {"type": "postgres", "uid": "scc-postgres"},
+      "targets": [{"format": "time_series", "rawSql": "SELECT bucket_time AS time, 100.0 * SUM(calls_failed) / NULLIF(SUM(calls_total), 0) AS error_rate FROM public.call_timeseries WHERE $__timeFilter(bucket_time) GROUP BY bucket_time ORDER BY bucket_time", "refId": "A"}],
+      "fieldConfig": {"defaults": {"unit": "percent", "min": 0, "custom": {"drawStyle": "line", "lineInterpolation": "smooth", "fillOpacity": 12, "showPoints": "auto"}}},
+      "options": {"legend": {"displayMode": "list", "placement": "bottom"}, "tooltip": {"mode": "single"}}
+    },
+    {
+      "type": "barchart",
+      "title": "Failed calls by carrier",
+      "id": 7,
+      "gridPos": {"h": 8, "w": 8, "x": 0, "y": 13},
+      "datasource": {"type": "postgres", "uid": "scc-postgres"},
+      "targets": [{"format": "table", "rawSql": "SELECT COALESCE(failed_carrier, '-') AS carrier, SUM(calls_failed) AS failed_calls FROM public.call_timeseries WHERE $__timeFilter(bucket_time) GROUP BY failed_carrier ORDER BY failed_calls DESC", "refId": "A"}],
+      "fieldConfig": {"defaults": {"unit": "short"}},
+      "options": {"orientation": "horizontal", "legend": {"displayMode": "hidden"}}
+    },
+    {
+      "type": "barchart",
+      "title": "Errors by result code",
+      "id": 8,
+      "gridPos": {"h": 8, "w": 8, "x": 8, "y": 13},
+      "datasource": {"type": "postgres", "uid": "scc-postgres"},
+      "targets": [{"format": "table", "rawSql": "SELECT result_code, COUNT(*) AS event_count FROM public.calls_stream WHERE $__timeFilter(start_time) AND result_code IN ('503_CONGESTION','500_SERVER_ERROR','504_GATEWAY_TIMEOUT','429_TOO_MANY_REQUESTS','408_REQUEST_TIMEOUT') GROUP BY result_code ORDER BY event_count DESC", "refId": "A"}],
+      "fieldConfig": {"defaults": {"unit": "short"}},
+      "options": {"orientation": "horizontal", "legend": {"displayMode": "hidden"}}
+    },
+    {
+      "type": "table",
+      "title": "Recent raw call logs",
+      "id": 9,
+      "gridPos": {"h": 8, "w": 8, "x": 16, "y": 13},
+      "datasource": {"type": "postgres", "uid": "scc-postgres"},
+      "targets": [{"format": "table", "rawSql": "SELECT start_time, call_id, end_time, duration, result_code, carrier FROM public.calls_stream WHERE $__timeFilter(start_time) ORDER BY start_time DESC LIMIT 100", "refId": "A"}],
+      "fieldConfig": {"defaults": {}}
+    },
+    {
+      "type": "text",
+      "title": "System component map",
+      "id": 10,
+      "gridPos": {"h": 6, "w": 24, "x": 0, "y": 21},
+      "options": {"mode": "markdown", "content": "### Data pipeline\n\n```text\nOutbound Producer / Dialer\n        |\n        v\nRedis Stream\n        |\n        v\nDB Writer\n        |\n        v\nPostgreSQL\n        |\n        v\ncall_timeseries\n```\n\nThis is the verified data pipeline scope. It is not a distributed call trace. Component-level latency, trace IDs and SIP request/response events are not available in the current data sources."}
+    }
+  ],
+  "refresh": "30s",
+  "schemaVersion": 39,
+  "style": "dark",
+  "tags": ["scc", "outbound", "demo"],
+  "templating": {"list": []},
+  "time": {"from": "now-24h", "to": "now"},
+  "timepicker": {},
+  "timezone": "browser",
+  "title": "SCC Outbound Demo Observability",
+  "uid": "scc-outbound-demo",
+  "version": 1
+}

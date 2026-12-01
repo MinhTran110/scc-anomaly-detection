@@ -113,7 +113,8 @@ CREATE TABLE IF NOT EXISTS public.calls_stream (
     end_time    TIMESTAMP WITHOUT TIME ZONE,
     duration    INTEGER,
     result_code VARCHAR(50),
-    carrier     VARCHAR(50) DEFAULT 'VIETTEL'
+    carrier     VARCHAR(50) DEFAULT 'VIETTEL',
+    employee_id INTEGER REFERENCES public.employees(employee_id) ON DELETE SET NULL
 );
 
 
@@ -126,7 +127,7 @@ CREATE TABLE IF NOT EXISTS public.call_timeseries
     calls_failed    INTEGER NOT NULL DEFAULT 0,
     failed_carrier  VARCHAR(50) NOT NULL DEFAULT '-',
     specific_error  VARCHAR(50) NOT NULL DEFAULT '-',
-    avg_duration    NUMERIC DEFAULT 0.0,
+    avg_duration    NUMERIC(12, 2) NOT NULL DEFAULT 0.0,
     n_employees     INTEGER NOT NULL DEFAULT 0,
     is_imputed      BOOLEAN NOT NULL DEFAULT false,
     created_at      TIMESTAMP WITHOUT TIME ZONE NOT NULL DEFAULT now()
@@ -136,6 +137,7 @@ ALTER TABLE public.call_timeseries ADD COLUMN IF NOT EXISTS calls_failed INTEGER
 ALTER TABLE public.call_timeseries ADD COLUMN IF NOT EXISTS failed_carrier VARCHAR(50) DEFAULT '-';
 ALTER TABLE public.call_timeseries ADD COLUMN IF NOT EXISTS specific_error VARCHAR(50) DEFAULT '-';
 ALTER TABLE public.calls_stream ADD COLUMN IF NOT EXISTS carrier VARCHAR(50) DEFAULT 'VIETTEL';
+ALTER TABLE public.calls_stream ADD COLUMN IF NOT EXISTS employee_id INTEGER;
 
 
 -- 1.9. NẠP DỮ LIỆU DANH MỤC BAN ĐẦU CHO call_results (SEED DATA)
@@ -216,18 +218,18 @@ BEGIN
             FROM public.calls_stream
             WHERE start_time IS NOT NULL
         ),
-        work_days AS (
+        date_series AS (
             SELECT generate_series(
                 min_day,
                 date_trunc('day', max_time),
                 interval '1 day'
             )::date AS work_day
             FROM time_bounds
-            WHERE extract(isodow FROM generate_series(
-                min_day,
-                date_trunc('day', max_time),
-                interval '1 day'
-            )) BETWEEN 1 AND 5
+        ),
+        work_days AS (
+            SELECT work_day
+            FROM date_series
+            WHERE extract(isodow FROM work_day) BETWEEN 1 AND 5
         ),
         buckets AS (
             SELECT (d.work_day + (s * interval '15 min'))::timestamp AS bucket_time
@@ -252,7 +254,7 @@ BEGIN
                 (ARRAY_AGG(result_code ORDER BY (result_code IN ('503_CONGESTION', '500_SERVER_ERROR', '504_GATEWAY_TIMEOUT', '429_TOO_MANY_REQUESTS', '408_REQUEST_TIMEOUT')) DESC) 
                  FILTER (WHERE result_code IN ('503_CONGESTION', '500_SERVER_ERROR', '504_GATEWAY_TIMEOUT', '429_TOO_MANY_REQUESTS', '408_REQUEST_TIMEOUT')))[1] AS specific_error,
                 ROUND(AVG(duration), 2) AS avg_duration,
-                0 AS n_employees
+                COUNT(DISTINCT employee_id) FILTER (WHERE employee_id IS NOT NULL) AS n_employees
             FROM public.calls_stream
             WHERE start_time IS NOT NULL AND end_time IS NOT NULL
             GROUP BY 1
@@ -265,7 +267,7 @@ BEGIN
             COALESCE(ca.failed_carrier, '-') AS failed_carrier,
             COALESCE(ca.specific_error, '-') AS specific_error,
             COALESCE(ca.avg_duration, 0.0)   AS avg_duration,
-            0                                AS n_employees,
+            COALESCE(ca.n_employees, 0)       AS n_employees,
             (ca.calls_total IS NULL)         AS is_imputed,
             now()                            AS created_at
         FROM buckets b

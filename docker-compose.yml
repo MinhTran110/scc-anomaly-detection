@@ -81,6 +81,26 @@ services:
       - ./.env:/app/.env
     restart: always
 
+  # 5. Grafana demo observability dashboard
+  grafana:
+    image: grafana/grafana:11.5.2
+    container_name: scc_grafana
+    ports:
+      - "3000:3000"
+    environment:
+      - GF_SECURITY_ADMIN_USER=admin
+      - GF_SECURITY_ADMIN_PASSWORD=admin
+      - GF_USERS_ALLOW_SIGN_UP=false
+      - GF_SERVER_ROOT_URL=http://localhost:3000
+    depends_on:
+      - db
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+    restart: unless-stopped
+
 volumes:
   redis_data:
   postgres_data:
+  grafana_data:

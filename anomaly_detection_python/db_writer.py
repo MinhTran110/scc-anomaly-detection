@@ -18,6 +18,11 @@ from typing import List, Dict, Any, Optional
 import psycopg2
 from psycopg2.extras import execute_values
 
+try:
+    from result_mapping import CONNECTED_RESULTS, TECHNICAL_FAILURE_RESULTS
+except ImportError:
+    from anomaly_detection_python.result_mapping import CONNECTED_RESULTS, TECHNICAL_FAILURE_RESULTS
+
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 
 def _safe_int(val, default=0):
@@ -169,20 +174,38 @@ class DBWriter:
                     end_time    timestamp without time zone,
                     duration    integer,
                     result_code character varying(50),
-                    carrier     character varying(50) DEFAULT 'VIETTEL'
+                    carrier     character varying(50) DEFAULT 'VIETTEL',
+                    employee_id integer
                 );
 
                 -- Bổ sung cột carrier nếu bảng đã tồn tại từ trước
                 ALTER TABLE public.calls_stream ADD COLUMN IF NOT EXISTS carrier character varying(50) DEFAULT 'VIETTEL';
+                ALTER TABLE public.calls_stream ADD COLUMN IF NOT EXISTS employee_id integer;
+                CREATE INDEX IF NOT EXISTS idx_calls_stream_start_time ON public.calls_stream (start_time);
+                DO $$
+                BEGIN
+                    IF to_regclass('public.employees') IS NOT NULL
+                       AND NOT EXISTS (
+                           SELECT 1 FROM pg_constraint
+                           WHERE conname = 'fk_calls_stream_employee'
+                             AND conrelid = 'public.calls_stream'::regclass
+                       ) THEN
+                        ALTER TABLE public.calls_stream
+                            ADD CONSTRAINT fk_calls_stream_employee
+                            FOREIGN KEY (employee_id)
+                            REFERENCES public.employees(employee_id)
+                            ON DELETE SET NULL;
+                    END IF;
+                END $$;
 
                 CREATE TABLE IF NOT EXISTS public.call_timeseries (
                     bucket_time     timestamp without time zone NOT NULL PRIMARY KEY,
                     calls_total     integer NOT NULL DEFAULT 0,
                     calls_connected integer NOT NULL DEFAULT 0,
                     calls_failed    integer NOT NULL DEFAULT 0,
-                    failed_carrier  character varying(50),
-                    specific_error  character varying(50),
-                    avg_duration    numeric,
+                    failed_carrier  character varying(50) NOT NULL DEFAULT '-',
+                    specific_error  character varying(50) NOT NULL DEFAULT '-',
+                    avg_duration    numeric(12, 2) NOT NULL DEFAULT 0.0,
                     n_employees     integer NOT NULL DEFAULT 0,
                     is_imputed      boolean NOT NULL DEFAULT false,
                     created_at      timestamp without time zone NOT NULL DEFAULT now()
@@ -192,6 +215,17 @@ class DBWriter:
                 ALTER TABLE public.call_timeseries ADD COLUMN IF NOT EXISTS calls_failed integer NOT NULL DEFAULT 0;
                 ALTER TABLE public.call_timeseries ADD COLUMN IF NOT EXISTS failed_carrier character varying(50);
                 ALTER TABLE public.call_timeseries ADD COLUMN IF NOT EXISTS specific_error character varying(50);
+                ALTER TABLE public.call_timeseries ALTER COLUMN failed_carrier SET DEFAULT '-';
+                ALTER TABLE public.call_timeseries ALTER COLUMN specific_error SET DEFAULT '-';
+                ALTER TABLE public.call_timeseries ALTER COLUMN avg_duration SET DEFAULT 0.0;
+                UPDATE public.call_timeseries
+                SET failed_carrier = COALESCE(failed_carrier, '-'),
+                    specific_error = COALESCE(specific_error, '-'),
+                    avg_duration = COALESCE(avg_duration, 0.0)
+                WHERE failed_carrier IS NULL OR specific_error IS NULL OR avg_duration IS NULL;
+                ALTER TABLE public.call_timeseries ALTER COLUMN failed_carrier SET NOT NULL;
+                ALTER TABLE public.call_timeseries ALTER COLUMN specific_error SET NOT NULL;
+                ALTER TABLE public.call_timeseries ALTER COLUMN avg_duration SET NOT NULL;
                 """)
             logging.info(f"✅ [DBWriter] Đã đảm bảo schema bảng sẵn sàng trên {target['id']}.")
         except Exception as e:
@@ -202,8 +236,17 @@ class DBWriter:
         if not records:
             return 0
 
+        # New producer records must carry a real employee mapping. Legacy raw
+        # rows remain nullable and are handled by the migration/recovery path.
+        missing_employee = [r.get("call_id") for r in records if r.get("employee_id") is None]
+        if missing_employee:
+            raise ValueError(
+                "employee_id is required for new call records; "
+                f"missing call_id values: {missing_employee[:5]}"
+            )
+
         query_stream = """
-        INSERT INTO public.calls_stream (call_id, start_time, end_time, duration, result_code, carrier)
+        INSERT INTO public.calls_stream (call_id, start_time, end_time, duration, result_code, carrier, employee_id)
         VALUES %s
         ON CONFLICT (call_id) DO NOTHING;
         """
@@ -214,10 +257,27 @@ class DBWriter:
                 str(r.get("end_time", "")),
                 _safe_int(r.get("duration", 0)),
                 str(r.get("result_code", "UNKNOWN")),
-                str(r.get("carrier", "VIETTEL"))
+                str(r.get("carrier", "VIETTEL")),
+                _safe_int(r.get("employee_id"))
             )
             for r in records
         ]
+
+        def payload(record):
+            """Return the fields whose identity is defined by call_id."""
+            return (
+                str(record.get("start_time", "")),
+                str(record.get("end_time", "")),
+                _safe_int(record.get("duration", 0)),
+                str(record.get("result_code", "UNKNOWN")),
+                str(record.get("carrier", "VIETTEL")),
+                _safe_int(record.get("employee_id")),
+            )
+
+        incoming = {
+            _safe_int(record.get("call_id")): payload(record)
+            for record in records
+        }
 
         success_count = 0
         for target in self.targets:
@@ -226,7 +286,40 @@ class DBWriter:
                 continue
             try:
                 with conn.cursor() as cur:
-                    # 1. Ghi vào calls_stream
+                    # Detect conflicting replays before ON CONFLICT handling.
+                    # An identical payload is an idempotent retry; a different
+                    # payload for the same call_id is a data-integrity error.
+                    cur.execute(
+                        """
+                        SELECT call_id, start_time, end_time, duration,
+                               result_code, carrier, employee_id
+                        FROM public.calls_stream
+                        WHERE call_id = ANY(%s)
+                        """,
+                        (list(incoming.keys()),),
+                    )
+                    existing = {
+                        int(row[0]): (
+                            str(row[1]) if row[1] is not None else "",
+                            str(row[2]) if row[2] is not None else "",
+                            int(row[3]) if row[3] is not None else 0,
+                            str(row[4]) if row[4] is not None else "UNKNOWN",
+                            str(row[5]) if row[5] is not None else "VIETTEL",
+                            int(row[6]) if row[6] is not None else 0,
+                        )
+                        for row in cur.fetchall()
+                    }
+                    conflicts = [
+                        call_id for call_id, old_payload in existing.items()
+                        if old_payload != incoming[call_id]
+                    ]
+                    if conflicts:
+                        raise ValueError(
+                            f"Conflicting payload for existing call_id values: {conflicts[:10]}"
+                        )
+
+                    # 1. Ghi vào calls_stream. Identical retries are ignored;
+                    # conflicts were rejected above rather than hidden.
                     execute_values(cur, query_stream, data_tuples_stream)
 
                     # 2. Nếu là DB có bảng public.calls (như trên MinhTQ70), đồng bộ thẳng vào bảng calls
@@ -277,8 +370,10 @@ class DBWriter:
 
         return success_count
 
-    def sync_timeseries_aggregation(self) -> bool:
+    def sync_timeseries_aggregation(self, affected_buckets=None) -> bool:
         """Đồng bộ và tính toán time-series 15 phút từ calls_stream sang call_timeseries trên tất cả mục tiêu."""
+        if affected_buckets:
+            return self._aggregate_affected_buckets(affected_buckets)
         agg_query = """
         INSERT INTO public.call_timeseries (
             bucket_time,
@@ -322,12 +417,10 @@ class DBWriter:
                 COUNT(call_id) FILTER (
                     WHERE result_code IN ('503_CONGESTION', '500_SERVER_ERROR', '504_GATEWAY_TIMEOUT', '429_TOO_MANY_REQUESTS', '408_REQUEST_TIMEOUT')
                 ) AS calls_failed,
-                (ARRAY_AGG(carrier ORDER BY (result_code IN ('503_CONGESTION', '500_SERVER_ERROR', '504_GATEWAY_TIMEOUT', '429_TOO_MANY_REQUESTS', '408_REQUEST_TIMEOUT')) DESC) 
-                 FILTER (WHERE result_code IN ('503_CONGESTION', '500_SERVER_ERROR', '504_GATEWAY_TIMEOUT', '429_TOO_MANY_REQUESTS', '408_REQUEST_TIMEOUT')))[1] AS failed_carrier,
-                (ARRAY_AGG(result_code ORDER BY (result_code IN ('503_CONGESTION', '500_SERVER_ERROR', '504_GATEWAY_TIMEOUT', '429_TOO_MANY_REQUESTS', '408_REQUEST_TIMEOUT')) DESC) 
-                 FILTER (WHERE result_code IN ('503_CONGESTION', '500_SERVER_ERROR', '504_GATEWAY_TIMEOUT', '429_TOO_MANY_REQUESTS', '408_REQUEST_TIMEOUT')))[1] AS specific_error,
+                (ARRAY_AGG(carrier ORDER BY carrier) FILTER (WHERE result_code IN ('503_CONGESTION', '500_SERVER_ERROR', '504_GATEWAY_TIMEOUT', '429_TOO_MANY_REQUESTS', '408_REQUEST_TIMEOUT')))[1] AS failed_carrier,
+                (ARRAY_AGG(result_code ORDER BY result_code) FILTER (WHERE result_code IN ('503_CONGESTION', '500_SERVER_ERROR', '504_GATEWAY_TIMEOUT', '429_TOO_MANY_REQUESTS', '408_REQUEST_TIMEOUT')))[1] AS specific_error,
                 ROUND(AVG(duration), 2) AS avg_duration,
-                0 AS n_employees
+                COUNT(DISTINCT employee_id) FILTER (WHERE employee_id IS NOT NULL) AS n_employees
             FROM public.calls_stream
             WHERE start_time IS NOT NULL AND end_time IS NOT NULL
             GROUP BY 1
@@ -340,7 +433,7 @@ class DBWriter:
             COALESCE(ca.failed_carrier, '-') AS failed_carrier,
             COALESCE(ca.specific_error, '-') AS specific_error,
             COALESCE(ca.avg_duration, 0.0)   AS avg_duration,
-            0                                AS n_employees,
+            COALESCE(ca.n_employees, 0)      AS n_employees,
             (ca.calls_total IS NULL)         AS is_imputed,
             now()                            AS created_at
         FROM buckets b
@@ -371,6 +464,83 @@ class DBWriter:
 
         return overall_ok
 
+    def rebuild_timeseries(self, start_time, end_time) -> bool:
+        """Rebuild affected buckets in a half-open time range."""
+        buckets = []
+        for target in self.targets:
+            conn = self._get_target_connection(target)
+            if not conn:
+                continue
+            with conn.cursor() as cur:
+                cur.execute("""
+                    SELECT DISTINCT date_trunc('hour', start_time)
+                        + floor(extract(minute FROM start_time) / 15) * interval '15 min'
+                    FROM public.calls_stream
+                    WHERE start_time >= %s AND start_time < %s
+                    ORDER BY 1
+                """, (start_time, end_time))
+                buckets = [row[0] for row in cur.fetchall()]
+            break
+        return self._aggregate_affected_buckets(buckets)
+
+    def _aggregate_affected_buckets(self, affected_buckets) -> bool:
+        """Recalculate only supplied buckets from calls_stream, idempotently."""
+        buckets = sorted({str(value) for value in affected_buckets})
+        query = """
+        WITH raw AS (
+            SELECT date_trunc('hour', start_time)
+                   + floor(extract(minute FROM start_time) / 15) * interval '15 min' AS bucket_time,
+                   call_id, duration, carrier, result_code, employee_id
+            FROM public.calls_stream
+            WHERE start_time IS NOT NULL
+              AND date_trunc('hour', start_time)
+                  + floor(extract(minute FROM start_time) / 15) * interval '15 min'
+                  = ANY(%s::timestamp[])
+        ), agg AS (
+            SELECT bucket_time,
+                   COUNT(*)::integer AS calls_total,
+                   COUNT(*) FILTER (WHERE result_code = ANY(%s))::integer AS calls_connected,
+                   COUNT(*) FILTER (WHERE result_code = ANY(%s))::integer AS calls_failed,
+                   (ARRAY_AGG(carrier ORDER BY carrier) FILTER (WHERE result_code = ANY(%s)))[1] AS failed_carrier,
+                   (ARRAY_AGG(result_code ORDER BY result_code) FILTER (WHERE result_code = ANY(%s)))[1] AS specific_error,
+                   COALESCE(ROUND(AVG(duration)::numeric, 2), 0.0) AS avg_duration,
+                   COUNT(DISTINCT employee_id) FILTER (WHERE employee_id IS NOT NULL)::integer AS n_employees
+            FROM raw GROUP BY bucket_time
+        ), requested AS (SELECT unnest(%s::timestamp[]) AS bucket_time)
+        INSERT INTO public.call_timeseries
+            (bucket_time, calls_total, calls_connected, calls_failed, failed_carrier,
+             specific_error, avg_duration, n_employees, is_imputed, created_at)
+        SELECT r.bucket_time, COALESCE(a.calls_total, 0), COALESCE(a.calls_connected, 0),
+               COALESCE(a.calls_failed, 0), COALESCE(a.failed_carrier, '-'),
+               COALESCE(a.specific_error, '-'), COALESCE(a.avg_duration, 0.0),
+               COALESCE(a.n_employees, 0), (a.bucket_time IS NULL), now()
+        FROM requested r LEFT JOIN agg a USING (bucket_time)
+        ON CONFLICT (bucket_time) DO UPDATE SET
+            calls_total = EXCLUDED.calls_total,
+            calls_connected = EXCLUDED.calls_connected,
+            calls_failed = EXCLUDED.calls_failed,
+            failed_carrier = EXCLUDED.failed_carrier,
+            specific_error = EXCLUDED.specific_error,
+            avg_duration = EXCLUDED.avg_duration,
+            n_employees = EXCLUDED.n_employees,
+            is_imputed = EXCLUDED.is_imputed,
+            created_at = EXCLUDED.created_at
+        """
+        ok = False
+        for target in self.targets:
+            conn = self._get_target_connection(target)
+            if not conn:
+                continue
+            try:
+                with conn.cursor() as cur:
+                    args = (buckets, list(CONNECTED_RESULTS), list(TECHNICAL_FAILURE_RESULTS),
+                            list(TECHNICAL_FAILURE_RESULTS), list(TECHNICAL_FAILURE_RESULTS), buckets)
+                    cur.execute(query, args)
+                ok = True
+            except Exception as exc:
+                logging.error("[DBWriter] Affected-bucket aggregation failed on %s: %s", target["id"], exc)
+        return ok
+
 if __name__ == "__main__":
     import sys
     print("🔄 Đang thực hiện Backfill & Đồng bộ chuỗi thời gian cho toàn bộ Database...")
@@ -381,4 +551,3 @@ if __name__ == "__main__":
     else:
         print("❌ Có lỗi xảy ra trong quá trình đồng bộ.")
         sys.exit(1)
-
