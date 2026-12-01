@@ -15,6 +15,8 @@ import os
 import time
 import json
 import random
+import gc
+import resource
 from pathlib import Path
 from datetime import datetime, timedelta
 import numpy as np
@@ -138,7 +140,10 @@ def run_continuous_producer(bucket_delay_seconds: float = 3.5):
         sim_date = None
         start_bucket_idx = 0
         past_records = []
-        today_records = []
+        # Do not retain every CDR for the whole simulated day. The durable
+        # source for reporting/recovery is PostgreSQL; retaining the day in
+        # Python caused avoidable memory growth on a constrained host.
+        today_record_count = 0
 
         try:
             primary_conn = db_writer.get_connection()
@@ -262,24 +267,25 @@ def run_continuous_producer(bucket_delay_seconds: float = 3.5):
                     call_id += 1
                     bucket_calls.append(rec)
 
-            # Chia nhỏ danh sách cuộc gọi thành các đợt ghi (Batch 30 - 50 cuộc)
-            chunks = []
-            i = 0
-            while i < len(bucket_calls):
-                chunk_sz = min(50, len(bucket_calls) - i)
-                chunks.append(bucket_calls[i : i + chunk_sz])
-                i += chunk_sz
+            # Process one bounded chunk at a time. Do not build a second list
+            # containing all slices of the bucket.
+            batch_size = 25
+            n_chunks = (len(bucket_calls) + batch_size - 1) // batch_size
+            sub_delay = bucket_delay_seconds / max(n_chunks, 1)
 
-            n_chunks = max(len(chunks), 1)
-            sub_delay = bucket_delay_seconds / n_chunks
-
-            if chunks:
-                for chunk in chunks:
+            if bucket_calls:
+                for i in range(0, len(bucket_calls), batch_size):
+                    chunk = bucket_calls[i : i + batch_size]
                     for rec in chunk:
-                        stream_engine.publish_call(rec)
+                        if not stream_engine.publish_call(rec):
+                            raise RuntimeError(f"Redis publish failed for call_id={rec.get('call_id')}")
                     # Ghi nhận trực tiếp vào bảng calls_stream và calls trong PostgreSQL
-                    db_writer.save_calls_batch(chunk)
-                    today_records.extend(chunk)
+                    saved = db_writer.save_calls_batch(chunk)
+                    if saved != len(chunk):
+                        raise RuntimeError(
+                            f"PostgreSQL persistence incomplete: saved={saved}, expected={len(chunk)}"
+                        )
+                    today_record_count += saved
                     time.sleep(sub_delay)
             else:
                 time.sleep(bucket_delay_seconds)
@@ -308,13 +314,10 @@ def run_continuous_producer(bucket_delay_seconds: float = 3.5):
                 "call_id", "start_time", "end_time", "duration", "result_code", "carrier",
                 "campaign_id", "customer_id", "employee_id",
             ]
-            normalized_records = []
-            for record in new_records:
-                normalized_records.append({
+            normalized_records = [{
                     column: record.get(column, "")
                     for column in buffer_columns
-                })
-            tmp_file = DATA_DIR / "stream_buffer.tmp"
+                } for record in new_records]
             pd.DataFrame(normalized_records, columns=buffer_columns).to_csv(
                 STREAM_FILE,
                 mode="a",
@@ -324,6 +327,28 @@ def run_continuous_producer(bucket_delay_seconds: float = 3.5):
 
             # Recalculate only the bucket just written; never rescan history.
             db_writer.sync_timeseries_aggregation([b_start.to_pydatetime()])
+
+            # Keep only the small statistic needed by the alert message before
+            # releasing the full bucket CDR list below.
+            system_errors = {
+                "503_CONGESTION",
+                "500_SERVER_ERROR",
+                "504_GATEWAY_TIMEOUT",
+                "429_TOO_MANY_REQUESTS",
+                "408_REQUEST_TIMEOUT",
+            }
+            bucket_error_count = sum(
+                1 for record in bucket_calls
+                if record.get("result_code") in system_errors
+            )
+
+            # Release per-bucket references before the next bucket. This is
+            # deliberately explicit because the producer runs for many days.
+            del normalized_records, new_records, bucket_calls
+            gc.collect()
+            if idx % 4 == 0:
+                rss_mb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
+                print(f"[memory] producer_peak_rss_mb={rss_mb:.1f} bucket={idx + 1}/{total_buckets}")
 
             # Gửi cảnh báo Telegram nếu có sự cố phát sinh
             bucket_key = b_start.strftime("%Y-%m-%d %H:%M")
@@ -387,7 +412,7 @@ def run_continuous_producer(bucket_delay_seconds: float = 3.5):
                     outage_carrier = anomaly_plan.get("outage_carrier", "VIETTEL")
                     outage_err = anomaly_plan.get("outage_error", "503_CONGESTION")
                     SYSTEM_ERRORS = {"503_CONGESTION", "500_SERVER_ERROR", "504_GATEWAY_TIMEOUT", "429_TOO_MANY_REQUESTS", "408_REQUEST_TIMEOUT"}
-                    n_err = sum(1 for c in bucket_calls if c["result_code"] in SYSTEM_ERRORS)
+                    n_err = bucket_error_count
                     pct_err = (n_err / n_calls * 100) if n_calls > 0 else 0
                     err_info = TELECOM_ERROR_METADATA.get(outage_err, {
                         "title": f"SỰ CỐ VIỄN THÔNG {outage_err}",
@@ -406,7 +431,7 @@ def run_continuous_producer(bucket_delay_seconds: float = 3.5):
                         f"• <i>Mở SCC Dashboard > Tab 1 để tra cứu chi tiết từng mã cuộc gọi (call_id) lỗi.</i>"
                     )
 
-            print(f"[{b_start.strftime('%H:%M')} -> {b_end.strftime('%H:%M')}] Chốt khung {idx+1:2d}/38: {n_calls:2d} cuộc (chia {len(chunks)} đợt 1-2 cuộc) | {tag}")
+            print(f"[{b_start.strftime('%H:%M')} -> {b_end.strftime('%H:%M')}] Chốt khung {idx+1:2d}/38: {n_calls:2d} cuộc (chia {n_chunks} đợt tối đa {batch_size}) | {tag}")
 
         # Kiểm tra nếu vòng lặp kết thúc bình thường (đạt đủ 38 khung lúc 17:30)
         if not SIGNAL_FILE.exists():
@@ -416,7 +441,23 @@ def run_continuous_producer(bucket_delay_seconds: float = 3.5):
             
             # Tính toán time series và xuất báo cáo ảnh Telegram
             try:
-                df_today = pd.DataFrame(today_records)
+                # Read only the completed simulation day from the durable raw
+                # table for reporting. Never retain the whole day in memory
+                # during production.
+                primary_conn = db_writer.get_connection()
+                df_today = pd.DataFrame()
+                if primary_conn and primary_conn.closed == 0:
+                    df_today = pd.read_sql_query(
+                        """
+                        SELECT call_id, start_time, end_time, duration,
+                               result_code, carrier, employee_id
+                        FROM public.calls_stream
+                        WHERE start_time >= %s AND start_time < %s
+                        ORDER BY start_time
+                        """,
+                        primary_conn,
+                        params=(sim_date, sim_date + timedelta(days=1)),
+                    )
                 if not df_today.empty:
                     df_today["start_time"] = pd.to_datetime(df_today["start_time"])
                     df_today["bucket_time"] = df_today["start_time"].dt.floor("15min")
@@ -432,8 +473,7 @@ def run_continuous_producer(bucket_delay_seconds: float = 3.5):
 
             # Đã vô hiệu hóa cơ chế cắt gọt 10 ngày để toàn bộ dữ liệu lịch sử
             # được tích lũy liên tục qua các ngày (ngày 11, 12, 13...) phục vụ Superset & Analytics.
-            tot_accumulated = len(today_records) + len(past_records)
-            print(f"📊 [Dữ liệu tích lũy] Toàn bộ lịch sử được bảo toàn: {tot_accumulated:,} cuộc gọi (Không cắt ngày cũ).")
+            print(f"📊 [Dữ liệu tích lũy] Đã persist trong ngày: {today_record_count:,} cuộc gọi (Không cắt ngày cũ).")
 
             print("⏱ Tạm dừng 4s để Dashboard hoàn tất hiển thị, sau đó tự động chuyển sang ngày tiếp theo...")
             print("=" * 75 + "\n")
