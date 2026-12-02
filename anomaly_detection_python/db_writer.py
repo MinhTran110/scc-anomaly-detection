@@ -22,6 +22,10 @@ try:
     from result_mapping import CONNECTED_RESULTS, TECHNICAL_FAILURE_RESULTS
 except ImportError:
     from anomaly_detection_python.result_mapping import CONNECTED_RESULTS, TECHNICAL_FAILURE_RESULTS
+try:
+    from cdr_contract import validate_cdr
+except ImportError:
+    from anomaly_detection_python.cdr_contract import validate_cdr
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 
@@ -238,12 +242,7 @@ class DBWriter:
 
         # New producer records must carry a real employee mapping. Legacy raw
         # rows remain nullable and are handled by the migration/recovery path.
-        missing_employee = [r.get("call_id") for r in records if r.get("employee_id") is None]
-        if missing_employee:
-            raise ValueError(
-                "employee_id is required for new call records; "
-                f"missing call_id values: {missing_employee[:5]}"
-            )
+        records = [validate_cdr(record) for record in records]
 
         query_stream = """
         INSERT INTO public.calls_stream (call_id, start_time, end_time, duration, result_code, carrier, employee_id)
@@ -253,11 +252,11 @@ class DBWriter:
         data_tuples_stream = [
             (
                 _safe_int(r.get("call_id")),
-                str(r.get("start_time", "")),
-                str(r.get("end_time", "")),
-                _safe_int(r.get("duration", 0)),
-                str(r.get("result_code", "UNKNOWN")),
-                str(r.get("carrier", "VIETTEL")),
+                r["start_time"],
+                r["end_time"],
+                r["duration"],
+                r["result_code"],
+                r["carrier"],
                 _safe_int(r.get("employee_id"))
             )
             for r in records
@@ -266,12 +265,8 @@ class DBWriter:
         def payload(record):
             """Return the fields whose identity is defined by call_id."""
             return (
-                str(record.get("start_time", "")),
-                str(record.get("end_time", "")),
-                _safe_int(record.get("duration", 0)),
-                str(record.get("result_code", "UNKNOWN")),
-                str(record.get("carrier", "VIETTEL")),
-                _safe_int(record.get("employee_id")),
+                record["start_time"], record["end_time"], record["duration"],
+                record["result_code"], record["carrier"], record["employee_id"],
             )
 
         incoming = {

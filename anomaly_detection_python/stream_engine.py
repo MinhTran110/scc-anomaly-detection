@@ -8,19 +8,28 @@ Hỗ trợ:
 import os
 import json
 import logging
+import time
 from collections import deque
 from threading import Lock
 from typing import Dict, List, Optional, Tuple
 
+try:
+    from cdr_contract import serialize_cdr
+except ImportError:
+    from anomaly_detection_python.cdr_contract import serialize_cdr
+
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 
 class StreamEngine:
-    def __init__(self, redis_host: str = None, redis_port: int = None, stream_key: str = "scc_call_stream"):
+    def __init__(self, redis_host: str = None, redis_port: int = None, stream_key: str = "scc_call_stream", max_retries: int = 3):
         if redis_host is None:
             redis_host = os.environ.get("REDIS_HOST", "localhost")
         if redis_port is None:
             redis_port = int(os.environ.get("REDIS_PORT", 6379))
         self.stream_key = stream_key
+        self.redis_host = redis_host
+        self.redis_port = redis_port
+        self.max_retries = max(1, max_retries)
         self.redis_client = None
         self.use_redis = False
         
@@ -46,16 +55,67 @@ class StreamEngine:
             logging.warning(f"⚠️ Không thể kết nối Redis ({e}). Tự động kích hoạt chế độ: IN-MEMORY THREAD-SAFE STREAM (Fallback Mode).")
 
     def publish_call(self, record: dict) -> bool:
-        """Producer đẩy sự kiện cuộc gọi vào Stream (Non-blocking)."""
-        if self.use_redis and self.redis_client:
+        """Publish with bounded retry; never report RAM fallback as durable success."""
+        serialized = serialize_cdr(record)
+        for attempt in range(self.max_retries):
+            if not self.use_redis or self.redis_client is None:
+                self._reconnect()
+            if self.use_redis and self.redis_client:
+                try:
+                    self.redis_client.xadd(self.stream_key, serialized)
+                    return True
+                except Exception as exc:
+                    logging.warning("Redis XADD failed attempt %s/%s: %s", attempt + 1, self.max_retries, exc)
+                    # Keep the client for the next bounded attempt. A
+                    # transient command failure must not replace a usable
+                    # injected/client connection before retrying.
+            if attempt + 1 < self.max_retries:
+                time.sleep(0.1 * (2 ** attempt))
+
+        logging.error("Redis publish exhausted retries for call_id=%s", record.get("call_id"))
+        self.use_redis = False
+        return False
+
+    def _reconnect(self) -> bool:
+        try:
+            import redis
+            client = redis.Redis(host=self.redis_host, port=self.redis_port, db=0,
+                                 decode_responses=True, socket_timeout=2)
+            client.ping()
+            self.redis_client = client
+            self.use_redis = True
             try:
-                serialized = {k: str(v) for k, v in record.items()}
-                self.redis_client.xadd(self.stream_key, serialized)
-                return True
-            except Exception as e:
-                logging.error(f"Lỗi khi xadd vào Redis: {e}")
-        
-        # Fallback local buffer
-        with self._lock:
-            self._local_buffer.append(record)
-        return True
+                client.xgroup_create(self.stream_key, "scc_aggregator_group", id="0", mkstream=True)
+            except Exception:
+                pass
+            return True
+        except Exception as exc:
+            self.redis_client = None
+            self.use_redis = False
+            logging.warning("Redis reconnect failed: %s", exc)
+            return False
+
+    def read_group(self, consumer: str, count: int = 10, block_ms: int = 1000):
+        """Read pending/new messages. Messages remain pending until ACK."""
+        if not self.use_redis or not self.redis_client:
+            return []
+        try:
+            return self.redis_client.xreadgroup(
+                "scc_aggregator_group", consumer,
+                {self.stream_key: ">"}, count=count, block=block_ms
+            )
+        except Exception as exc:
+            self.use_redis = False
+            logging.warning("Redis XREADGROUP failed: %s", exc)
+            return []
+
+    def acknowledge(self, message_id: str) -> bool:
+        """ACK only after the caller confirms PostgreSQL persistence."""
+        if not self.use_redis or not self.redis_client:
+            return False
+        try:
+            return bool(self.redis_client.xack(self.stream_key, "scc_aggregator_group", message_id))
+        except Exception as exc:
+            logging.warning("Redis XACK failed for %s: %s", message_id, exc)
+            self.use_redis = False
+            return False
