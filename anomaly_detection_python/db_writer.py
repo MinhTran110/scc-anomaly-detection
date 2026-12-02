@@ -460,7 +460,7 @@ class DBWriter:
         return overall_ok
 
     def rebuild_timeseries(self, start_time, end_time) -> bool:
-        """Rebuild affected buckets in a half-open time range."""
+        """Rebuild every 15-minute bucket intersecting a half-open range."""
         buckets = []
         for target in self.targets:
             conn = self._get_target_connection(target)
@@ -471,12 +471,53 @@ class DBWriter:
                     SELECT DISTINCT date_trunc('hour', start_time)
                         + floor(extract(minute FROM start_time) / 15) * interval '15 min'
                     FROM public.calls_stream
-                    WHERE start_time >= %s AND start_time < %s
+                    WHERE start_time >= date_trunc('hour', %s::timestamp)
+                      + floor(extract(minute FROM %s::timestamp) / 15) * interval '15 min'
+                      AND start_time < date_trunc('hour', %s::timestamp)
+                      + ceil(extract(minute FROM %s::timestamp) / 15) * interval '15 min'
                     ORDER BY 1
-                """, (start_time, end_time))
+                """, (start_time, start_time, end_time, end_time))
                 buckets = [row[0] for row in cur.fetchall()]
             break
         return self._aggregate_affected_buckets(buckets)
+
+    def reconcile_timeseries(self, start_time, end_time):
+        """Return raw-vs-aggregate metric discrepancies without modifying data."""
+        for target in self.targets:
+            conn = self._get_target_connection(target)
+            if not conn:
+                continue
+            with conn.cursor() as cur:
+                cur.execute("""
+                    WITH raw AS (
+                        SELECT date_trunc('hour', start_time)
+                               + floor(extract(minute FROM start_time) / 15) * interval '15 min' bucket_time,
+                               count(*)::integer calls_total,
+                               count(*) FILTER (WHERE result_code = ANY(%s))::integer calls_connected,
+                               count(*) FILTER (WHERE result_code = ANY(%s))::integer calls_failed,
+                               count(DISTINCT employee_id) FILTER (WHERE employee_id IS NOT NULL)::integer n_employees,
+                               coalesce(round(avg(duration)::numeric, 2), 0.0) avg_duration
+                        FROM public.calls_stream
+                        WHERE start_time >= %s AND start_time < %s
+                        GROUP BY 1
+                    )
+                    SELECT t.bucket_time, t.calls_total, r.calls_total raw_calls_total,
+                           t.calls_connected, r.calls_connected raw_calls_connected,
+                           t.calls_failed, r.calls_failed raw_calls_failed,
+                           t.n_employees, r.n_employees raw_n_employees,
+                           t.avg_duration, r.avg_duration raw_avg_duration
+                    FROM public.call_timeseries t JOIN raw r USING (bucket_time)
+                    WHERE t.bucket_time >= %s AND t.bucket_time < %s
+                      AND (t.calls_total <> r.calls_total
+                        OR t.calls_connected <> r.calls_connected
+                        OR t.calls_failed <> r.calls_failed
+                        OR t.n_employees <> r.n_employees
+                        OR coalesce(t.avg_duration, 0) <> coalesce(r.avg_duration, 0))
+                    ORDER BY t.bucket_time
+                """, (list(CONNECTED_RESULTS), list(TECHNICAL_FAILURE_RESULTS),
+                      start_time, end_time, start_time, end_time))
+                return cur.fetchall()
+        return []
 
     def _aggregate_affected_buckets(self, affected_buckets) -> bool:
         """Recalculate only supplied buckets from calls_stream, idempotently."""

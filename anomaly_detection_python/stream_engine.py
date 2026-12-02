@@ -109,6 +109,35 @@ class StreamEngine:
             logging.warning("Redis XREADGROUP failed: %s", exc)
             return []
 
+    def read_pending(self, consumer: str, count: int = 10):
+        """Replay this consumer's pending messages after a restart."""
+        if not self.use_redis or not self.redis_client:
+            return []
+        try:
+            return self.redis_client.xreadgroup(
+                "scc_aggregator_group", consumer,
+                {self.stream_key: "0"}, count=count, block=0
+            )
+        except Exception as exc:
+            self.use_redis = False
+            logging.warning("Redis pending replay failed: %s", exc)
+            return []
+
+    def reclaim_pending(self, consumer: str, min_idle_ms: int = 60_000, count: int = 10):
+        """Claim abandoned pending messages for recovery by this consumer."""
+        if not self.use_redis or not self.redis_client:
+            return []
+        try:
+            result = self.redis_client.xautoclaim(
+                self.stream_key, "scc_aggregator_group", consumer,
+                min_idle_ms, "0-0", count=count
+            )
+            return result[1] if isinstance(result, (list, tuple)) and len(result) > 1 else []
+        except Exception as exc:
+            self.use_redis = False
+            logging.warning("Redis pending reclaim failed: %s", exc)
+            return []
+
     def acknowledge(self, message_id: str) -> bool:
         """ACK only after the caller confirms PostgreSQL persistence."""
         if not self.use_redis or not self.redis_client:
