@@ -216,6 +216,18 @@ class DBWriter:
                     created_at      timestamp without time zone NOT NULL DEFAULT now()
                 );
 
+                CREATE TABLE IF NOT EXISTS public.call_timeseries_error_detail (
+                    bucket_time timestamp without time zone NOT NULL,
+                    carrier character varying(50) NOT NULL,
+                    error_code character varying(50) NOT NULL,
+                    calls_failed integer NOT NULL DEFAULT 0,
+                    PRIMARY KEY (bucket_time, carrier, error_code)
+                );
+                CREATE INDEX IF NOT EXISTS idx_timeseries_error_detail_carrier_time
+                    ON public.call_timeseries_error_detail (carrier, bucket_time);
+                CREATE INDEX IF NOT EXISTS idx_timeseries_error_detail_error_time
+                    ON public.call_timeseries_error_detail (error_code, bucket_time);
+
                 -- Bổ sung các cột lỗi nếu bảng call_timeseries đã tồn tại
                 ALTER TABLE public.call_timeseries ADD COLUMN IF NOT EXISTS calls_failed integer NOT NULL DEFAULT 0;
                 ALTER TABLE public.call_timeseries ADD COLUMN IF NOT EXISTS failed_carrier character varying(50);
@@ -581,6 +593,47 @@ class DBWriter:
                     args = (buckets, list(CONNECTED_RESULTS), list(TECHNICAL_FAILURE_RESULTS),
                             list(TECHNICAL_FAILURE_RESULTS), list(TECHNICAL_FAILURE_RESULTS), buckets)
                     cur.execute(query, args)
+                    cur.execute(
+                        """
+                        WITH detail AS (
+                            SELECT date_trunc('hour', start_time)
+                                   + floor(extract(minute FROM start_time) / 15) * interval '15 min' AS bucket_time,
+                                   COALESCE(NULLIF(trim(carrier), ''), 'UNKNOWN') AS carrier,
+                                   result_code AS error_code,
+                                   COUNT(*)::integer AS calls_failed
+                            FROM public.calls_stream
+                            WHERE start_time IS NOT NULL
+                              AND result_code = ANY(%s)
+                              AND date_trunc('hour', start_time)
+                                  + floor(extract(minute FROM start_time) / 15) * interval '15 min'
+                                  = ANY(%s::timestamp[])
+                            GROUP BY 1, 2, 3
+                        ), requested AS (SELECT unnest(%s::timestamp[]) AS bucket_time)
+                        DELETE FROM public.call_timeseries_error_detail d
+                        WHERE d.bucket_time IN (SELECT bucket_time FROM requested)
+                        """,
+                        (list(TECHNICAL_FAILURE_RESULTS), buckets, buckets),
+                    )
+                    cur.execute(
+                        """
+                        INSERT INTO public.call_timeseries_error_detail
+                            (bucket_time, carrier, error_code, calls_failed)
+                        SELECT date_trunc('hour', start_time)
+                               + floor(extract(minute FROM start_time) / 15) * interval '15 min',
+                               COALESCE(NULLIF(trim(carrier), ''), 'UNKNOWN'),
+                               result_code, COUNT(*)::integer
+                        FROM public.calls_stream
+                        WHERE start_time IS NOT NULL
+                          AND result_code = ANY(%s)
+                          AND date_trunc('hour', start_time)
+                              + floor(extract(minute FROM start_time) / 15) * interval '15 min'
+                              = ANY(%s::timestamp[])
+                        GROUP BY 1, 2, 3
+                        ON CONFLICT (bucket_time, carrier, error_code)
+                        DO UPDATE SET calls_failed = EXCLUDED.calls_failed
+                        """,
+                        (list(TECHNICAL_FAILURE_RESULTS), buckets),
+                    )
                 ok = True
             except Exception as exc:
                 logging.error("[DBWriter] Affected-bucket aggregation failed on %s: %s", target["id"], exc)

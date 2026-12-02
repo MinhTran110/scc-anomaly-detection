@@ -5,6 +5,12 @@
 
 BEGIN;
 
+-- P1.1 metric contract (backward-compatible):
+-- calls_failed is the technical-failure count, not every business outcome.
+-- calls_connected retains the existing ANSWERED/CALLBACK_REQUESTED/
+-- NOT_INTERESTED definition. DROP_TRAFFIC remains a traffic indicator and is
+-- intentionally excluded from the technical-failure set.
+
 -- ==============================================================================
 -- PHẦN 1: ĐỊNH NGHĨA SCHEMA QUAN HỆ CHUẨN (TƯƠNG THÍCH HOÀN HẢO ERD TOOL)
 -- ==============================================================================
@@ -132,6 +138,23 @@ CREATE TABLE IF NOT EXISTS public.call_timeseries
     is_imputed      BOOLEAN NOT NULL DEFAULT false,
     created_at      TIMESTAMP WITHOUT TIME ZONE NOT NULL DEFAULT now()
 );
+
+-- Canonical technical-error detail for full carrier/error breakdown.
+-- call_timeseries.failed_carrier and specific_error remain representative
+-- backward-compatible fields; this table stores every observed combination.
+CREATE TABLE IF NOT EXISTS public.call_timeseries_error_detail
+(
+    bucket_time  TIMESTAMP WITHOUT TIME ZONE NOT NULL,
+    carrier      VARCHAR(50) NOT NULL,
+    error_code   VARCHAR(50) NOT NULL,
+    calls_failed INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (bucket_time, carrier, error_code)
+);
+
+CREATE INDEX IF NOT EXISTS idx_timeseries_error_detail_carrier_time
+    ON public.call_timeseries_error_detail (carrier, bucket_time);
+CREATE INDEX IF NOT EXISTS idx_timeseries_error_detail_error_time
+    ON public.call_timeseries_error_detail (error_code, bucket_time);
 
 ALTER TABLE public.call_timeseries ADD COLUMN IF NOT EXISTS calls_failed INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE public.call_timeseries ADD COLUMN IF NOT EXISTS failed_carrier VARCHAR(50) DEFAULT '-';
