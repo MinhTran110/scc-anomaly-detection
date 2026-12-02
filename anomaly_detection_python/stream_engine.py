@@ -14,9 +14,9 @@ from threading import Lock
 from typing import Dict, List, Optional, Tuple
 
 try:
-    from cdr_contract import serialize_cdr
+    from cdr_contract import deserialize_cdr, serialize_cdr
 except ImportError:
-    from anomaly_detection_python.cdr_contract import serialize_cdr
+    from anomaly_detection_python.cdr_contract import deserialize_cdr, serialize_cdr
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 
@@ -148,3 +148,28 @@ class StreamEngine:
             logging.warning("Redis XACK failed for %s: %s", message_id, exc)
             self.use_redis = False
             return False
+
+    def process_once(self, consumer: str, persist_callback, count: int = 10,
+                     block_ms: int = 1000, reclaim_idle_ms: int = 60_000) -> int:
+        """Persist pending/new messages and ACK only after callback succeeds.
+
+        ``persist_callback`` receives a list of validated CDR dictionaries and
+        must return truthy only after all required persistence targets succeed.
+        A false result leaves the Redis message pending for retry.
+        """
+        messages = self.read_pending(consumer, count=count)
+        if not messages:
+            messages = self.reclaim_pending(consumer, min_idle_ms=reclaim_idle_ms, count=count)
+        if not messages:
+            messages = self.read_group(consumer, count=count, block_ms=block_ms)
+
+        processed = 0
+        for _, entries in messages:
+            for message_id, payload in entries:
+                try:
+                    cdr = deserialize_cdr(payload)
+                    if persist_callback([cdr]) and self.acknowledge(message_id):
+                        processed += 1
+                except Exception as exc:
+                    logging.error("Message %s remains pending after persistence error: %s", message_id, exc)
+        return processed

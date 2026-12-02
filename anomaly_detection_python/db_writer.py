@@ -112,6 +112,7 @@ class DBWriter:
             })
 
         logging.info(f"🔌 [DBWriter] Đã kích hoạt cơ chế ghi song song {len(self.targets)} Database mục tiêu.")
+        self.last_batch_status: Dict[str, Dict[str, Any]] = {}
 
     def get_connection(self) -> Optional[Any]:
         """Tương thích ngược: Trả về kết nối chính (DB1)."""
@@ -275,9 +276,11 @@ class DBWriter:
         }
 
         success_count = 0
+        self.last_batch_status = {}
         for target in self.targets:
             conn = self._get_target_connection(target)
             if not conn:
+                self.last_batch_status[target["id"]] = {"ok": False, "saved": 0, "error": "connection unavailable"}
                 continue
             try:
                 with conn.cursor() as cur:
@@ -355,14 +358,20 @@ class DBWriter:
                         execute_values(cur, query_calls, calls_tuples)
 
                 success_count = len(data_tuples_stream)
+                self.last_batch_status[target["id"]] = {"ok": True, "saved": len(data_tuples_stream), "error": None}
             except Exception as e:
                 logging.error(f"❌ [DBWriter] Lỗi ghi batch cuộc gọi vào {target['id']}: {e}")
+                self.last_batch_status[target["id"]] = {"ok": False, "saved": 0, "error": str(e)}
                 try:
                     if target.get("conn") and not target["conn"].closed:
                         target["conn"].rollback()
                 except Exception:
                     pass
 
+        # A batch is reported successful only when every configured target
+        # persisted it. A partial dual-write must remain retryable.
+        if not self.last_batch_status or not all(item["ok"] for item in self.last_batch_status.values()):
+            return 0
         return success_count
 
     def sync_timeseries_aggregation(self, affected_buckets=None) -> bool:
