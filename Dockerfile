@@ -8,9 +8,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# Cài đặt các gói hệ thống cần thiết (build-essential, curl)
+# Runtime image: dependencies use binary wheels; compiler toolchains are not
+# included in the production image.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential \
     curl \
     && rm -rf /var/lib/apt/lists/*
 

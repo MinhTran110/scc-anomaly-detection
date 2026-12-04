@@ -31,6 +31,11 @@ except ImportError:
     except ImportError:
         send_telegram_photo = None
 
+try:
+    from result_mapping import TECHNICAL_FAILURE_RESULTS
+except ImportError:
+    from anomaly_detection_python.result_mapping import TECHNICAL_FAILURE_RESULTS
+
 DATA_DIR = BASE_DIR / "data"
 DATA_DIR.mkdir(exist_ok=True)
 EXPORTED_REPORTS_FILE = DATA_DIR / "exported_reports.json"
@@ -85,13 +90,14 @@ def process_single_date(df_date, the_date, is_live_today: bool = False, active_b
     else:
         completed_data = df_date.copy()
 
-    SYSTEM_ERRORS = {"503_CONGESTION", "500_SERVER_ERROR", "504_GATEWAY_TIMEOUT", "429_TOO_MANY_REQUESTS", "408_REQUEST_TIMEOUT"}
+    SYSTEM_ERRORS = TECHNICAL_FAILURE_RESULTS
 
     if completed_data.empty:
         ts = full_day_grid.copy()
         ts["calls_total"] = 0
         ts["calls_503"] = 0
         ts["calls_failed"] = 0
+        ts["technical_failures"] = 0
         ts["calls_answered"] = 0
         ts["avg_duration"] = 0.0
         ts["failed_carrier"] = "-"
@@ -121,10 +127,12 @@ def process_single_date(df_date, the_date, is_live_today: bool = False, active_b
         else:
             agg = agg_main
             agg["calls_failed"] = 0
+            agg["technical_failures"] = 0
             agg["failed_carrier"] = "-"
             agg["specific_error"] = "-"
 
         agg["calls_failed"] = agg["calls_failed"].fillna(0).astype(int)
+        agg["technical_failures"] = agg["calls_failed"]
         agg["calls_503"] = agg["calls_failed"]
         agg["failed_carrier"] = agg["failed_carrier"].fillna("-")
         agg["specific_error"] = agg["specific_error"].fillna("-")
@@ -133,6 +141,7 @@ def process_single_date(df_date, the_date, is_live_today: bool = False, active_b
         ts["calls_total"] = ts["calls_total"].fillna(0).astype(int)
         ts["calls_503"] = ts["calls_503"].fillna(0).astype(int)
         ts["calls_failed"] = ts["calls_failed"].fillna(0).astype(int)
+        ts["technical_failures"] = ts["technical_failures"].fillna(0).astype(int)
         ts["calls_answered"] = ts["calls_answered"].fillna(0).astype(int)
         ts["avg_duration"] = ts["avg_duration"].fillna(0.0)
         ts["failed_carrier"] = ts["failed_carrier"].fillna("-")

@@ -387,9 +387,19 @@ class DBWriter:
         return success_count
 
     def sync_timeseries_aggregation(self, affected_buckets=None) -> bool:
-        """Đồng bộ và tính toán time-series 15 phút từ calls_stream sang call_timeseries trên tất cả mục tiêu."""
+        """Refresh aggregates.
+
+        Runtime callers must provide affected buckets.  A full rebuild remains
+        available only through the explicit ``rebuild_all_timeseries`` method
+        for controlled backfills and maintenance jobs.
+        """
         if affected_buckets:
             return self._aggregate_affected_buckets(affected_buckets)
+        logging.error("[DBWriter] Refusing implicit full aggregate rebuild; use rebuild_all_timeseries().")
+        return False
+
+    def rebuild_all_timeseries(self) -> bool:
+        """Explicit maintenance/backfill operation; never used by ingestion."""
         agg_query = """
         INSERT INTO public.call_timeseries (
             bucket_time,
@@ -473,12 +483,130 @@ class DBWriter:
             try:
                 with conn.cursor() as cur:
                     cur.execute(agg_query)
+                    self._rebuild_error_detail(target, cur)
                 logging.info(f"📊 [DBWriter] Đã đồng bộ và tính toán xong chuỗi thời gian vào {target['id']}.")
                 overall_ok = True
             except Exception as e:
                 logging.error(f"❌ [DBWriter] Lỗi đồng bộ call_timeseries trên {target['id']}: {e}")
 
         return overall_ok
+
+    def enqueue_rebuild_buckets(self, affected_buckets) -> bool:
+        """Durably coalesce affected buckets for a future aggregate worker."""
+        buckets = sorted({str(value) for value in affected_buckets if value is not None})
+        if not buckets:
+            return True
+        ok = False
+        for target in self.targets:
+            conn = self._get_target_connection(target)
+            if not conn:
+                continue
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        INSERT INTO public.aggregate_rebuild_queue
+                            (bucket_time, status, requested_at, last_error)
+                        SELECT unnest(%s::timestamp[]), 'PENDING', now(), NULL
+                        ON CONFLICT (bucket_time) DO UPDATE SET
+                            status = CASE
+                                WHEN aggregate_rebuild_queue.status = 'PROCESSING'
+                                THEN aggregate_rebuild_queue.status
+                                ELSE 'PENDING'
+                            END,
+                            requested_at = now(),
+                            last_error = NULL
+                        """,
+                        (buckets,),
+                    )
+                ok = True
+            except Exception as exc:
+                logging.error("[DBWriter] Failed to enqueue rebuild buckets on %s: %s", target["id"], exc)
+        return ok
+
+    def claim_rebuild_buckets(self, limit: int = 100):
+        """Claim pending buckets with row locks for an aggregate worker."""
+        limit = max(1, min(int(limit), 1000))
+        for target in self.targets:
+            conn = self._get_target_connection(target)
+            if not conn:
+                continue
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        WITH picked AS (
+                            SELECT bucket_time
+                            FROM public.aggregate_rebuild_queue
+                            WHERE status = 'PENDING'
+                            ORDER BY requested_at
+                            FOR UPDATE SKIP LOCKED
+                            LIMIT %s
+                        )
+                        UPDATE public.aggregate_rebuild_queue q
+                        SET status = 'PROCESSING', locked_at = now(),
+                            attempts = q.attempts + 1
+                        FROM picked
+                        WHERE q.bucket_time = picked.bucket_time
+                        RETURNING q.bucket_time
+                        """,
+                        (limit,),
+                    )
+                    return [row[0] for row in cur.fetchall()]
+            except Exception as exc:
+                logging.error("[DBWriter] Failed to claim rebuild buckets on %s: %s", target["id"], exc)
+        return []
+
+    def finish_rebuild_buckets(self, buckets, error: str | None = None) -> bool:
+        """Mark claimed buckets completed or retryable after worker execution."""
+        values = sorted({str(value) for value in buckets if value is not None})
+        if not values:
+            return True
+        status = 'FAILED' if error else 'COMPLETED'
+        for target in self.targets:
+            conn = self._get_target_connection(target)
+            if not conn:
+                continue
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        UPDATE public.aggregate_rebuild_queue
+                        SET status = %s,
+                            completed_at = CASE WHEN %s = 'COMPLETED' THEN now() ELSE completed_at END,
+                            last_error = %s
+                        WHERE bucket_time = ANY(%s::timestamp[])
+                        """,
+                        (status, status, error, values),
+                    )
+                return True
+            except Exception as exc:
+                logging.error("[DBWriter] Failed to finish rebuild buckets on %s: %s", target["id"], exc)
+        return False
+
+    @staticmethod
+    def _rebuild_error_detail(target, cur):
+        """Rebuild all detail rows for an explicit maintenance operation."""
+        """Rebuild the detail aggregate from raw CDRs for full synchronization."""
+        cur.execute("DELETE FROM public.call_timeseries_error_detail")
+        cur.execute(
+            """
+            INSERT INTO public.call_timeseries_error_detail
+                (bucket_time, carrier, error_code, calls_failed)
+            SELECT date_trunc('hour', start_time)
+                   + floor(extract(minute FROM start_time) / 15) * interval '15 min',
+                   COALESCE(NULLIF(trim(carrier), ''), 'UNKNOWN'),
+                   result_code,
+                   COUNT(*)::integer
+            FROM public.calls_stream
+            WHERE start_time IS NOT NULL
+              AND result_code = ANY(%s)
+            GROUP BY 1, 2, 3
+            ON CONFLICT (bucket_time, carrier, error_code)
+            DO UPDATE SET calls_failed = EXCLUDED.calls_failed
+            """,
+            (list(TECHNICAL_FAILURE_RESULTS),),
+        )
 
     def rebuild_timeseries(self, start_time, end_time) -> bool:
         """Rebuild every 15-minute bucket intersecting a half-open range."""
@@ -537,6 +665,44 @@ class DBWriter:
                     ORDER BY t.bucket_time
                 """, (list(CONNECTED_RESULTS), list(TECHNICAL_FAILURE_RESULTS),
                       start_time, end_time, start_time, end_time))
+                return cur.fetchall()
+        return []
+
+    def reconcile_error_detail(self, start_time, end_time):
+        """Return raw-vs-detail discrepancies without modifying either table."""
+        for target in self.targets:
+            conn = self._get_target_connection(target)
+            if not conn:
+                continue
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    WITH raw AS (
+                        SELECT date_trunc('hour', start_time)
+                               + floor(extract(minute FROM start_time) / 15) * interval '15 min' bucket_time,
+                               COALESCE(NULLIF(trim(carrier), ''), 'UNKNOWN') carrier,
+                               result_code error_code, count(*)::integer calls_failed
+                        FROM public.calls_stream
+                        WHERE start_time >= %s AND start_time < %s
+                          AND result_code = ANY(%s)
+                        GROUP BY 1, 2, 3
+                    )
+                    SELECT COALESCE(r.bucket_time, d.bucket_time),
+                           COALESCE(r.carrier, d.carrier),
+                           COALESCE(r.error_code, d.error_code),
+                           r.calls_failed, d.calls_failed
+                    FROM raw r
+                    FULL JOIN public.call_timeseries_error_detail d
+                      ON d.bucket_time = r.bucket_time
+                     AND d.carrier = r.carrier
+                     AND d.error_code = r.error_code
+                    WHERE ((r.bucket_time >= %s AND r.bucket_time < %s)
+                       OR (d.bucket_time >= %s AND d.bucket_time < %s))
+                      AND r.calls_failed IS DISTINCT FROM d.calls_failed
+                    """,
+                    (start_time, end_time, list(TECHNICAL_FAILURE_RESULTS),
+                     start_time, end_time, start_time, end_time),
+                )
                 return cur.fetchall()
         return []
 
@@ -643,7 +809,7 @@ if __name__ == "__main__":
     import sys
     print("🔄 Đang thực hiện Backfill & Đồng bộ chuỗi thời gian cho toàn bộ Database...")
     writer = DBWriter()
-    ok = writer.sync_timeseries_aggregation()
+    ok = writer.rebuild_all_timeseries()
     if ok:
         print("✅ Backfill hoàn tất thành công! Mọi khung giờ thiếu trong quá khứ đã được bù đủ.")
     else:

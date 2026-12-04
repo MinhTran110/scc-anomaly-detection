@@ -39,9 +39,14 @@ except ImportError:
     plotly_events = None
 from PIL import ImageFile
 
+try:
+    from result_mapping import TECHNICAL_FAILURE_RESULTS
+except ImportError:
+    from anomaly_detection_python.result_mapping import TECHNICAL_FAILURE_RESULTS
+
 ImageFile.LOAD_TRUNCATED_IMAGES = True
 
-SYSTEM_ERRORS = ["503_CONGESTION", "500_SERVER_ERROR", "504_GATEWAY_TIMEOUT", "429_TOO_MANY_REQUESTS", "408_REQUEST_TIMEOUT"]
+SYSTEM_ERRORS = TECHNICAL_FAILURE_RESULTS
 
 st.set_page_config(
     page_title="SCC Outbound - Telecom NOC & Anomaly System",
@@ -471,6 +476,7 @@ from daily_reporter import (
     MIN_FAIL_FLOOR,
     MIN_SPIKE_VOLUME_FLOOR
 )
+from dashboard_data import load_calls_from_db
 
 try:
     from ml_inference_engine import SCCAnomalyInferenceEngine
@@ -666,15 +672,8 @@ def load_data_with_db_fallback():
             conn = writer._get_target_connection(target)
             if conn and conn.closed == 0:
                 with conn.cursor() as cur:
-                    cur.execute("""
-                        SELECT call_id, start_time, end_time, duration, result_code, carrier
-                        FROM public.calls_stream
-                        ORDER BY start_time ASC;
-                    """)
-                    rows = cur.fetchall()
-                    if rows and len(rows) >= 2:
-                        cols = ["call_id", "start_time", "end_time", "duration", "result_code", "carrier"]
-                        df = pd.DataFrame(rows, columns=cols)
+                    df = load_calls_from_db(writer)
+                    if len(df) >= 2:
                         try:
                             df.to_csv(STREAM_FILE, index=False)
                         except Exception:

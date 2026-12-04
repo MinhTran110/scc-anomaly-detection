@@ -37,6 +37,10 @@ except ImportError:
         send_telegram_message = None
 
 from daily_reporter import process_single_date, export_and_send_daily_report, HOURLY_PROFILE
+try:
+    from result_mapping import TECHNICAL_FAILURE_RESULTS
+except ImportError:
+    from anomaly_detection_python.result_mapping import TECHNICAL_FAILURE_RESULTS
 
 DATA_DIR = BASE_DIR / "data"
 DATA_DIR.mkdir(exist_ok=True)
@@ -330,13 +334,7 @@ def run_continuous_producer(bucket_delay_seconds: float = 3.5):
 
             # Keep only the small statistic needed by the alert message before
             # releasing the full bucket CDR list below.
-            system_errors = {
-                "503_CONGESTION",
-                "500_SERVER_ERROR",
-                "504_GATEWAY_TIMEOUT",
-                "429_TOO_MANY_REQUESTS",
-                "408_REQUEST_TIMEOUT",
-            }
+            system_errors = TECHNICAL_FAILURE_RESULTS
             bucket_error_count = sum(
                 1 for record in bucket_calls
                 if record.get("result_code") in system_errors
@@ -411,7 +409,7 @@ def run_continuous_producer(bucket_delay_seconds: float = 3.5):
                     day_notified.add(bucket_key)
                     outage_carrier = anomaly_plan.get("outage_carrier", "VIETTEL")
                     outage_err = anomaly_plan.get("outage_error", "503_CONGESTION")
-                    SYSTEM_ERRORS = {"503_CONGESTION", "500_SERVER_ERROR", "504_GATEWAY_TIMEOUT", "429_TOO_MANY_REQUESTS", "408_REQUEST_TIMEOUT"}
+                    SYSTEM_ERRORS = TECHNICAL_FAILURE_RESULTS
                     n_err = bucket_error_count
                     pct_err = (n_err / n_calls * 100) if n_calls > 0 else 0
                     err_info = TELECOM_ERROR_METADATA.get(outage_err, {
