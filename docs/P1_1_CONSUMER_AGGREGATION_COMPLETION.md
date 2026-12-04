@@ -97,5 +97,10 @@ Python environment, which has the PostgreSQL driver installed.
 - Automatic production aggregate worker deployment.
 - A production-grade migration runner/checksum enforcement.
 
+The repository now includes `scripts/migrate.py` with ordered migration
+execution and checksum protection. Runtime schema initialization defaults to
+disabled; local/demo environments must explicitly set
+`ALLOW_RUNTIME_SCHEMA_INIT=true` if they need the old bootstrap behavior.
+
 Threshold benchmark and production approval still require operational ground
 truth and are not substituted with source-level tests.

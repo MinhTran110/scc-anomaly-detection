@@ -153,7 +153,7 @@ class DBWriter:
                 target["active_host"] = h
                 target["active_port"] = p
                 target["last_failed_ts"] = 0
-                if not target.get("initialized"):
+                if not target.get("initialized") and os.getenv("ALLOW_RUNTIME_SCHEMA_INIT", "false").lower() in {"1", "true", "yes"}:
                     self._ensure_tables(target)
                     target["initialized"] = True
                 return conn
@@ -438,13 +438,13 @@ class DBWriter:
                 + floor(extract(minute FROM start_time) / 15) * interval '15 min' AS bucket_time,
                 COUNT(call_id) AS calls_total,
                 COUNT(call_id) FILTER (
-                    WHERE result_code IN ('ANSWERED', 'CALLBACK_REQUESTED', 'NOT_INTERESTED')
+                    WHERE result_code = ANY(%s)
                 ) AS calls_connected,
                 COUNT(call_id) FILTER (
-                    WHERE result_code IN ('503_CONGESTION', '500_SERVER_ERROR', '504_GATEWAY_TIMEOUT', '429_TOO_MANY_REQUESTS', '408_REQUEST_TIMEOUT')
+                    WHERE result_code = ANY(%s)
                 ) AS calls_failed,
-                (ARRAY_AGG(carrier ORDER BY carrier) FILTER (WHERE result_code IN ('503_CONGESTION', '500_SERVER_ERROR', '504_GATEWAY_TIMEOUT', '429_TOO_MANY_REQUESTS', '408_REQUEST_TIMEOUT')))[1] AS failed_carrier,
-                (ARRAY_AGG(result_code ORDER BY result_code) FILTER (WHERE result_code IN ('503_CONGESTION', '500_SERVER_ERROR', '504_GATEWAY_TIMEOUT', '429_TOO_MANY_REQUESTS', '408_REQUEST_TIMEOUT')))[1] AS specific_error,
+                (ARRAY_AGG(carrier ORDER BY carrier) FILTER (WHERE result_code = ANY(%s)))[1] AS failed_carrier,
+                (ARRAY_AGG(result_code ORDER BY result_code) FILTER (WHERE result_code = ANY(%s)))[1] AS specific_error,
                 ROUND(AVG(duration), 2) AS avg_duration,
                 COUNT(DISTINCT employee_id) FILTER (WHERE employee_id IS NOT NULL) AS n_employees
             FROM public.calls_stream
@@ -482,7 +482,15 @@ class DBWriter:
                 continue
             try:
                 with conn.cursor() as cur:
-                    cur.execute(agg_query)
+                    cur.execute(
+                        agg_query,
+                        (
+                            list(CONNECTED_RESULTS),
+                            list(TECHNICAL_FAILURE_RESULTS),
+                            list(TECHNICAL_FAILURE_RESULTS),
+                            list(TECHNICAL_FAILURE_RESULTS),
+                        ),
+                    )
                     self._rebuild_error_detail(target, cur)
                 logging.info(f"📊 [DBWriter] Đã đồng bộ và tính toán xong chuỗi thời gian vào {target['id']}.")
                 overall_ok = True
@@ -583,6 +591,20 @@ class DBWriter:
             except Exception as exc:
                 logging.error("[DBWriter] Failed to finish rebuild buckets on %s: %s", target["id"], exc)
         return False
+
+    def process_rebuild_queue(self, limit: int = 100) -> bool:
+        """Process one durable queue batch; intended for a separate worker."""
+        buckets = self.claim_rebuild_buckets(limit)
+        if not buckets:
+            return True
+        try:
+            if not self._aggregate_affected_buckets(buckets):
+                raise RuntimeError("affected-bucket aggregate failed")
+            return self.finish_rebuild_buckets(buckets)
+        except Exception as exc:
+            self.finish_rebuild_buckets(buckets, str(exc))
+            logging.exception("[DBWriter] Rebuild queue batch failed")
+            return False
 
     @staticmethod
     def _rebuild_error_detail(target, cur):

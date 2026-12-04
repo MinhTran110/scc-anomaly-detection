@@ -43,6 +43,7 @@ services:
       - HTTP_PROXY=http://proxy.fpt.vn:80
       - HTTPS_PROXY=http://proxy.fpt.vn:80
       - NO_PROXY=localhost,127.0.0.1,redis,db
+      - ALLOW_RUNTIME_SCHEMA_INIT=false
     depends_on:
       - redis
       - db
@@ -73,6 +74,7 @@ services:
       - HTTP_PROXY=http://proxy.fpt.vn:80
       - HTTPS_PROXY=http://proxy.fpt.vn:80
       - NO_PROXY=localhost,127.0.0.1,redis,db
+      - ALLOW_RUNTIME_SCHEMA_INIT=false
     depends_on:
       - redis
       - db
