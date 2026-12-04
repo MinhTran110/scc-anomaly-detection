@@ -728,6 +728,37 @@ class DBWriter:
                 return cur.fetchall()
         return []
 
+    def reconcile_detail_rollups(self, start_time, end_time):
+        """Return carrier/error rollup mismatches derived from detail rows."""
+        for target in self.targets:
+            conn = self._get_target_connection(target)
+            if not conn:
+                continue
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    WITH detail_total AS (
+                        SELECT bucket_time, SUM(calls_failed)::integer AS detail_total
+                        FROM public.call_timeseries_error_detail
+                        WHERE bucket_time >= %s AND bucket_time < %s
+                        GROUP BY bucket_time
+                    ), summary AS (
+                        SELECT bucket_time, calls_failed AS summary_total
+                        FROM public.call_timeseries
+                        WHERE bucket_time >= %s AND bucket_time < %s
+                          AND is_imputed = false
+                    )
+                    SELECT s.bucket_time,
+                           COALESCE(d.detail_total, 0), s.summary_total
+                    FROM summary s LEFT JOIN detail_total d USING (bucket_time)
+                    WHERE COALESCE(d.detail_total, 0) <> s.summary_total
+                    ORDER BY 1
+                    """,
+                    (start_time, end_time, start_time, end_time),
+                )
+                return cur.fetchall()
+        return []
+
     def _aggregate_affected_buckets(self, affected_buckets) -> bool:
         """Recalculate only supplied buckets from calls_stream, idempotently."""
         buckets = sorted({str(value) for value in affected_buckets})

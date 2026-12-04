@@ -476,7 +476,7 @@ from daily_reporter import (
     MIN_FAIL_FLOOR,
     MIN_SPIKE_VOLUME_FLOOR
 )
-from dashboard_data import load_calls_from_db
+from dashboard_data import load_calls_from_db, load_carrier_breakdown, load_error_breakdown
 
 try:
     from ml_inference_engine import SCCAnomalyInferenceEngine
@@ -810,6 +810,35 @@ def get_system_telemetry():
     except Exception as e:
         telemetry["db1"]["msg"] = str(e)
     return telemetry
+
+
+def render_technical_breakdown_additive(start_date, end_date, card_bg, border_col):
+    """Render optional carrier/error detail without changing legacy KPIs."""
+    st.markdown("#### Technical Failure Breakdown (Additive)")
+    st.caption(
+        "Bổ sung từ call_timeseries_error_detail; không thay thế KPI, ML hoặc threshold hiện tại."
+    )
+    try:
+        from anomaly_detection_python.db_writer import DBWriter
+
+        writer = DBWriter()
+        start_time = pd.Timestamp(start_date).to_pydatetime()
+        end_time = (pd.Timestamp(end_date) + pd.Timedelta(days=1)).to_pydatetime()
+        carrier_df = load_carrier_breakdown(writer, start_time, end_time)
+        error_df = load_error_breakdown(writer, start_time, end_time)
+        if carrier_df.empty and error_df.empty:
+            st.info("Chưa có technical-error detail trong khoảng thời gian đã chọn.")
+            return
+        left, right = st.columns(2)
+        with left:
+            st.markdown("**Theo nhà mạng**")
+            st.dataframe(carrier_df, use_container_width=True, hide_index=True)
+        with right:
+            st.markdown("**Theo mã lỗi**")
+            st.dataframe(error_df, use_container_width=True, hide_index=True)
+    except Exception as exc:
+        logging.warning("Technical breakdown unavailable: %s", exc)
+        st.warning("Technical breakdown tạm thời không khả dụng; KPI hiện tại vẫn được giữ nguyên.")
 
 # TẢI TRẠNG THÁI DỮ LIỆU
 pipeline_state = get_current_pipeline_state()
@@ -2606,6 +2635,8 @@ def render_live_monitoring_fragment():
         c4.metric("Tỷ Lệ Lỗi Viễn Thông 503", f"{all_err_pct:.2f}%", f"{tot_all_503} lỗi (Mục tiêu SLA <= 5.0%)")
         c5.metric("Độ Khả Dụng Vận Hành (SLA)", f"{sla_compliance_pct:.1f}%", "Tỷ lệ khung giờ không có sự cố P1")
         c6.metric("Tổng Số Sự Cố Ghi Nhận", f"{tot_all_p1} P1  |  {tot_all_p2} P2", "P1 Lỗi mạng / P2 Đột biến tải")
+
+        render_technical_breakdown_additive(t3_start_d, t3_end_d, card_bg, border_col)
 
         st.markdown("---")
 

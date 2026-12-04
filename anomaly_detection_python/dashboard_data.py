@@ -87,3 +87,43 @@ def load_error_detail(writer: Any, start_time, end_time, carrier=None) -> pd.Dat
         except Exception as exc:
             logging.warning("Dashboard detail query failed: %s", exc)
     return pd.DataFrame(columns=["bucket_time", "carrier", "error_code", "calls_failed"])
+
+
+def load_carrier_breakdown(writer: Any, start_time, end_time) -> pd.DataFrame:
+    """Return technical failures at bucket + carrier grain from detail rows."""
+    query = """
+        SELECT bucket_time, carrier, SUM(calls_failed)::integer AS technical_failures
+        FROM public.call_timeseries_error_detail
+        WHERE bucket_time >= %s AND bucket_time < %s
+        GROUP BY bucket_time, carrier
+        ORDER BY bucket_time, technical_failures DESC, carrier
+    """
+    columns = ["bucket_time", "carrier", "technical_failures"]
+    return _load_rollup(writer, query, (start_time, end_time), columns)
+
+
+def load_error_breakdown(writer: Any, start_time, end_time) -> pd.DataFrame:
+    """Return technical failures at bucket + error-code grain from detail rows."""
+    query = """
+        SELECT bucket_time, error_code, SUM(calls_failed)::integer AS technical_failures
+        FROM public.call_timeseries_error_detail
+        WHERE bucket_time >= %s AND bucket_time < %s
+        GROUP BY bucket_time, error_code
+        ORDER BY bucket_time, technical_failures DESC, error_code
+    """
+    columns = ["bucket_time", "error_code", "technical_failures"]
+    return _load_rollup(writer, query, (start_time, end_time), columns)
+
+
+def _load_rollup(writer: Any, query: str, args: tuple, columns: list[str]) -> pd.DataFrame:
+    for target in writer.targets:
+        conn = writer._get_target_connection(target)
+        if not conn or conn.closed != 0:
+            continue
+        try:
+            with conn.cursor() as cur:
+                cur.execute(query, args)
+                return pd.DataFrame(cur.fetchall(), columns=columns)
+        except Exception as exc:
+            logging.warning("Dashboard aggregate rollup query failed: %s", exc)
+    return pd.DataFrame(columns=columns)
