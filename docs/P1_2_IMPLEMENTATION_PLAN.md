@@ -19,7 +19,8 @@ P1.1 implementation modules are:
 P1.1 schema/migration files are `timeseries.sql` and migrations `001` through
 `005`. Tests are the files under `tests/`, including canonical metrics,
 aggregate consistency, persistence/recovery, stream reliability and migration
-runner tests. The latest recorded source suite is 27 passing tests.
+runner tests. The baseline suite had 27 passing tests; focused P1.2 rollup
+validation raised the current total to 34 passing tests.
 
 ## Current architecture and dependencies
 

@@ -38,3 +38,22 @@ validation scope.
 - No carrier-specific anomaly rule.
 - No threshold change.
 - No migration rerun or production migration.
+- No verified carrier catalog or alias policy was invented.
+
+## Focused validation
+
+The focused validation covered low-volume/high-rate and high-volume/low-rate
+carriers, a 503 isolated to one carrier, one error across multiple carriers,
+NULL/blank carrier normalization, late-arriving CDR recomputation, and
+summary/detail/rollup equality. The final source suite passed **34 tests**.
+
+Read-only current-raw reconciliation returned:
+
+```text
+summary mismatches = 0
+detail mismatches  = 0
+```
+
+Sixteen summary buckets after the current `calls_stream` maximum event time
+were separately classified as pre-generated legacy demo/future summaries.
+They were not deleted, remapped or used as P1.2 validation data.
