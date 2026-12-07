@@ -115,6 +115,22 @@ def load_error_breakdown(writer: Any, start_time, end_time) -> pd.DataFrame:
     return _load_rollup(writer, query, (start_time, end_time), columns)
 
 
+def load_campaign_breakdown(writer: Any, start_time, end_time) -> pd.DataFrame:
+    """Load campaign aggregate; ID 0 represents legacy/unassigned CDRs."""
+    query = """
+        SELECT bucket_time, campaign_id, calls_total, calls_answered,
+               calls_connected, technical_failures, business_failures,
+               unknown_results, avg_duration, n_employees
+        FROM public.call_timeseries_campaign
+        WHERE bucket_time >= %s AND bucket_time < %s
+        ORDER BY bucket_time, campaign_id
+    """
+    columns = ["bucket_time", "campaign_id", "calls_total", "calls_answered",
+               "calls_connected", "technical_failures", "business_failures",
+               "unknown_results", "avg_duration", "n_employees"]
+    return _load_rollup(writer, query, (start_time, end_time), columns)
+
+
 def _load_rollup(writer: Any, query: str, args: tuple, columns: list[str]) -> pd.DataFrame:
     for target in writer.targets:
         conn = writer._get_target_connection(target)

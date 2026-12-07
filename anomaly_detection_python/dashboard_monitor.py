@@ -476,7 +476,7 @@ from daily_reporter import (
     MIN_FAIL_FLOOR,
     MIN_SPIKE_VOLUME_FLOOR
 )
-from dashboard_data import load_calls_from_db, load_carrier_breakdown, load_error_breakdown
+from dashboard_data import load_calls_from_db, load_carrier_breakdown, load_error_breakdown, load_campaign_breakdown
 
 try:
     from ml_inference_engine import SCCAnomalyInferenceEngine
@@ -839,6 +839,28 @@ def render_technical_breakdown_additive(start_date, end_date, card_bg, border_co
     except Exception as exc:
         logging.warning("Technical breakdown unavailable: %s", exc)
         st.warning("Technical breakdown tạm thời không khả dụng; KPI hiện tại vẫn được giữ nguyên.")
+
+
+def render_campaign_breakdown_additive(start_date, end_date):
+    st.markdown("#### Campaign Breakdown (Additive)")
+    st.caption("Campaign ID 0 = legacy/unassigned; không thay đổi KPI, ML hoặc threshold.")
+    try:
+        from anomaly_detection_python.db_writer import DBWriter
+        writer = DBWriter()
+        start_time = pd.Timestamp(start_date).to_pydatetime()
+        end_time = (pd.Timestamp(end_date) + pd.Timedelta(days=1)).to_pydatetime()
+        frame = load_campaign_breakdown(writer, start_time, end_time)
+        if frame.empty:
+            st.info("Chưa có campaign aggregate trong khoảng thời gian đã chọn.")
+            return
+        frame = frame.copy()
+        frame["campaign_label"] = frame["campaign_id"].map(
+            lambda value: "UNKNOWN_CAMPAIGN" if int(value) == 0 else f"Campaign {int(value)}"
+        )
+        st.dataframe(frame, use_container_width=True, hide_index=True)
+    except Exception as exc:
+        logging.warning("Campaign breakdown unavailable: %s", exc)
+        st.warning("Campaign breakdown tạm thời không khả dụng; KPI hiện tại vẫn giữ nguyên.")
 
 # TẢI TRẠNG THÁI DỮ LIỆU
 pipeline_state = get_current_pipeline_state()
@@ -2637,6 +2659,7 @@ def render_live_monitoring_fragment():
         c6.metric("Tổng Số Sự Cố Ghi Nhận", f"{tot_all_p1} P1  |  {tot_all_p2} P2", "P1 Lỗi mạng / P2 Đột biến tải")
 
         render_technical_breakdown_additive(t3_start_d, t3_end_d, card_bg, border_col)
+        render_campaign_breakdown_additive(t3_start_d, t3_end_d)
 
         st.markdown("---")
 

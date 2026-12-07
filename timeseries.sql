@@ -120,7 +120,8 @@ CREATE TABLE IF NOT EXISTS public.calls_stream (
     duration    INTEGER,
     result_code VARCHAR(50),
     carrier     VARCHAR(50) DEFAULT 'VIETTEL',
-    employee_id INTEGER REFERENCES public.employees(employee_id) ON DELETE SET NULL
+    employee_id INTEGER REFERENCES public.employees(employee_id) ON DELETE SET NULL,
+    campaign_id INTEGER REFERENCES public.campaigns(campaign_id) ON DELETE SET NULL
 );
 
 
@@ -184,6 +185,9 @@ ALTER TABLE public.call_timeseries ADD COLUMN IF NOT EXISTS failed_carrier VARCH
 ALTER TABLE public.call_timeseries ADD COLUMN IF NOT EXISTS specific_error VARCHAR(50) DEFAULT '-';
 ALTER TABLE public.calls_stream ADD COLUMN IF NOT EXISTS carrier VARCHAR(50) DEFAULT 'VIETTEL';
 ALTER TABLE public.calls_stream ADD COLUMN IF NOT EXISTS employee_id INTEGER;
+ALTER TABLE public.calls_stream ADD COLUMN IF NOT EXISTS campaign_id INTEGER;
+CREATE INDEX IF NOT EXISTS idx_calls_stream_start_campaign
+    ON public.calls_stream (start_time, campaign_id);
 
 
 -- 1.9. NẠP DỮ LIỆU DANH MỤC BAN ĐẦU CHO call_results (SEED DATA)

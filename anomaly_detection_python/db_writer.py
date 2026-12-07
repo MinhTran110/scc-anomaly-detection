@@ -19,9 +19,15 @@ import psycopg2
 from psycopg2.extras import execute_values
 
 try:
-    from result_mapping import CONNECTED_RESULTS, TECHNICAL_FAILURE_RESULTS
+    from result_mapping import (
+        BUSINESS_FAILURE_RESULTS, CONNECTED_RESULTS, KNOWN_RESULT_CODES,
+        TECHNICAL_FAILURE_RESULTS,
+    )
 except ImportError:
-    from anomaly_detection_python.result_mapping import CONNECTED_RESULTS, TECHNICAL_FAILURE_RESULTS
+    from anomaly_detection_python.result_mapping import (
+        BUSINESS_FAILURE_RESULTS, CONNECTED_RESULTS, KNOWN_RESULT_CODES,
+        TECHNICAL_FAILURE_RESULTS,
+    )
 try:
     from cdr_contract import validate_cdr
 except ImportError:
@@ -180,13 +186,17 @@ class DBWriter:
                     duration    integer,
                     result_code character varying(50),
                     carrier     character varying(50) DEFAULT 'VIETTEL',
-                    employee_id integer
+                    employee_id integer,
+                    campaign_id integer
                 );
 
                 -- Bổ sung cột carrier nếu bảng đã tồn tại từ trước
                 ALTER TABLE public.calls_stream ADD COLUMN IF NOT EXISTS carrier character varying(50) DEFAULT 'VIETTEL';
                 ALTER TABLE public.calls_stream ADD COLUMN IF NOT EXISTS employee_id integer;
+                ALTER TABLE public.calls_stream ADD COLUMN IF NOT EXISTS campaign_id integer;
                 CREATE INDEX IF NOT EXISTS idx_calls_stream_start_time ON public.calls_stream (start_time);
+                CREATE INDEX IF NOT EXISTS idx_calls_stream_start_campaign
+                    ON public.calls_stream (start_time, campaign_id);
                 DO $$
                 BEGIN
                     IF to_regclass('public.employees') IS NOT NULL
@@ -228,6 +238,24 @@ class DBWriter:
                 CREATE INDEX IF NOT EXISTS idx_timeseries_error_detail_error_time
                     ON public.call_timeseries_error_detail (error_code, bucket_time);
 
+                CREATE TABLE IF NOT EXISTS public.call_timeseries_campaign (
+                    bucket_time timestamp without time zone NOT NULL,
+                    campaign_id integer NOT NULL DEFAULT 0,
+                    calls_total integer NOT NULL DEFAULT 0,
+                    calls_answered integer NOT NULL DEFAULT 0,
+                    calls_connected integer NOT NULL DEFAULT 0,
+                    technical_failures integer NOT NULL DEFAULT 0,
+                    business_failures integer NOT NULL DEFAULT 0,
+                    unknown_results integer NOT NULL DEFAULT 0,
+                    avg_duration numeric(12, 2) NOT NULL DEFAULT 0.0,
+                    n_employees integer NOT NULL DEFAULT 0,
+                    is_imputed boolean NOT NULL DEFAULT false,
+                    created_at timestamp without time zone NOT NULL DEFAULT now(),
+                    PRIMARY KEY (bucket_time, campaign_id)
+                );
+                CREATE INDEX IF NOT EXISTS idx_timeseries_campaign_id_time
+                    ON public.call_timeseries_campaign (campaign_id, bucket_time);
+
                 -- Bổ sung các cột lỗi nếu bảng call_timeseries đã tồn tại
                 ALTER TABLE public.call_timeseries ADD COLUMN IF NOT EXISTS calls_failed integer NOT NULL DEFAULT 0;
                 ALTER TABLE public.call_timeseries ADD COLUMN IF NOT EXISTS failed_carrier character varying(50);
@@ -258,7 +286,8 @@ class DBWriter:
         records = [validate_cdr(record) for record in records]
 
         query_stream = """
-        INSERT INTO public.calls_stream (call_id, start_time, end_time, duration, result_code, carrier, employee_id)
+        INSERT INTO public.calls_stream
+            (call_id, start_time, end_time, duration, result_code, carrier, employee_id, campaign_id)
         VALUES %s
         ON CONFLICT (call_id) DO NOTHING;
         """
@@ -270,7 +299,8 @@ class DBWriter:
                 r["duration"],
                 r["result_code"],
                 r["carrier"],
-                _safe_int(r.get("employee_id"))
+                _safe_int(r.get("employee_id")),
+                _safe_int(r.get("campaign_id")) if r.get("campaign_id") is not None else None,
             )
             for r in records
         ]
@@ -280,6 +310,7 @@ class DBWriter:
             return (
                 record["start_time"], record["end_time"], record["duration"],
                 record["result_code"], record["carrier"], record["employee_id"],
+                record.get("campaign_id"),
             )
 
         incoming = {
@@ -296,13 +327,24 @@ class DBWriter:
                 continue
             try:
                 with conn.cursor() as cur:
+                    campaign_ids = sorted({r["campaign_id"] for r in records if r.get("campaign_id") is not None})
+                    if campaign_ids:
+                        cur.execute("SELECT campaign_id FROM public.campaigns WHERE campaign_id = ANY(%s)", (campaign_ids,))
+                        known_campaigns = {int(row[0]) for row in cur.fetchall()}
+                        invalid_campaigns = sorted(set(campaign_ids) - known_campaigns)
+                        if invalid_campaigns:
+                            raise ValueError(
+                                "Invalid campaign_id values; batch quarantined/rejected: "
+                                f"{invalid_campaigns[:10]}"
+                            )
+
                     # Detect conflicting replays before ON CONFLICT handling.
                     # An identical payload is an idempotent retry; a different
                     # payload for the same call_id is a data-integrity error.
                     cur.execute(
                         """
                         SELECT call_id, start_time, end_time, duration,
-                               result_code, carrier, employee_id
+                               result_code, carrier, employee_id, campaign_id
                         FROM public.calls_stream
                         WHERE call_id = ANY(%s)
                         """,
@@ -316,6 +358,7 @@ class DBWriter:
                             str(row[4]) if row[4] is not None else "UNKNOWN",
                             str(row[5]) if row[5] is not None else "VIETTEL",
                             int(row[6]) if row[6] is not None else 0,
+                            int(row[7]) if row[7] is not None else None,
                         )
                         for row in cur.fetchall()
                     }
@@ -397,6 +440,94 @@ class DBWriter:
             return self._aggregate_affected_buckets(affected_buckets)
         logging.error("[DBWriter] Refusing implicit full aggregate rebuild; use rebuild_all_timeseries().")
         return False
+
+    def sync_campaign_aggregation(self, affected_buckets=None) -> bool:
+        """Rebuild campaign metrics independently from the P1.1 summary."""
+        if not affected_buckets:
+            logging.error("[DBWriter] Campaign aggregation requires affected buckets.")
+            return False
+        buckets = sorted({str(value) for value in affected_buckets})
+        for target in self.targets:
+            conn = self._get_target_connection(target)
+            if not conn:
+                continue
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("DELETE FROM public.call_timeseries_campaign WHERE bucket_time = ANY(%s::timestamp[])", (buckets,))
+                    cur.execute(
+                        """
+                        INSERT INTO public.call_timeseries_campaign
+                            (bucket_time, campaign_id, calls_total, calls_answered, calls_connected,
+                             technical_failures, business_failures, unknown_results, avg_duration,
+                             n_employees, is_imputed, created_at)
+                        SELECT date_trunc('hour', start_time)
+                               + floor(extract(minute FROM start_time) / 15) * interval '15 min',
+                               COALESCE(campaign_id, 0), COUNT(*)::integer,
+                               COUNT(*) FILTER (WHERE result_code = 'ANSWERED')::integer,
+                               COUNT(*) FILTER (WHERE result_code = ANY(%s))::integer,
+                               COUNT(*) FILTER (WHERE result_code = ANY(%s))::integer,
+                               COUNT(*) FILTER (WHERE result_code = ANY(%s))::integer,
+                               COUNT(*) FILTER (WHERE result_code IS NOT NULL AND result_code <> ALL(%s))::integer,
+                               COALESCE(ROUND(AVG(duration)::numeric, 2), 0.0),
+                               COUNT(DISTINCT employee_id) FILTER (WHERE employee_id IS NOT NULL)::integer,
+                               false, now()
+                        FROM public.calls_stream
+                        WHERE start_time IS NOT NULL
+                          AND date_trunc('hour', start_time)
+                              + floor(extract(minute FROM start_time) / 15) * interval '15 min'
+                              = ANY(%s::timestamp[])
+                        GROUP BY 1, COALESCE(campaign_id, 0)
+                        ON CONFLICT (bucket_time, campaign_id) DO UPDATE SET
+                            calls_total = EXCLUDED.calls_total,
+                            calls_answered = EXCLUDED.calls_answered,
+                            calls_connected = EXCLUDED.calls_connected,
+                            technical_failures = EXCLUDED.technical_failures,
+                            business_failures = EXCLUDED.business_failures,
+                            unknown_results = EXCLUDED.unknown_results,
+                            avg_duration = EXCLUDED.avg_duration,
+                            n_employees = EXCLUDED.n_employees,
+                            created_at = EXCLUDED.created_at
+                        """,
+                        (list(CONNECTED_RESULTS), list(TECHNICAL_FAILURE_RESULTS),
+                         list(BUSINESS_FAILURE_RESULTS), list(KNOWN_RESULT_CODES), buckets),
+                    )
+                return True
+            except Exception as exc:
+                logging.error("[DBWriter] Campaign aggregation failed on %s: %s", target["id"], exc)
+        return False
+
+    def reconcile_campaign_aggregation(self, start_time, end_time):
+        """Return campaign aggregate rows that differ from raw CDR counts."""
+        for target in self.targets:
+            conn = self._get_target_connection(target)
+            if not conn:
+                continue
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    WITH raw AS (
+                        SELECT date_trunc('hour', start_time)
+                               + floor(extract(minute FROM start_time) / 15) * interval '15 min' bucket_time,
+                               campaign_id, count(*)::integer calls_total
+                        FROM public.calls_stream
+                        WHERE start_time >= %s AND start_time < %s
+                        GROUP BY 1, campaign_id
+                    ), agg AS (
+                        SELECT bucket_time, campaign_id, calls_total
+                        FROM public.call_timeseries_campaign
+                        WHERE bucket_time >= %s AND bucket_time < %s
+                    )
+                    SELECT COALESCE(r.bucket_time, a.bucket_time),
+                           COALESCE(r.campaign_id, a.campaign_id),
+                           r.calls_total, a.calls_total
+                    FROM raw r FULL JOIN agg a USING (bucket_time, campaign_id)
+                    WHERE r.calls_total IS DISTINCT FROM a.calls_total
+                    ORDER BY 1, 2
+                    """,
+                    (start_time, end_time, start_time, end_time),
+                )
+                return cur.fetchall()
+        return []
 
     def rebuild_all_timeseries(self) -> bool:
         """Explicit maintenance/backfill operation; never used by ingestion."""
@@ -853,6 +984,8 @@ class DBWriter:
                         """,
                         (list(TECHNICAL_FAILURE_RESULTS), buckets),
                     )
+                if not self.sync_campaign_aggregation(buckets):
+                    raise RuntimeError("campaign aggregate rebuild failed")
                 ok = True
             except Exception as exc:
                 logging.error("[DBWriter] Affected-bucket aggregation failed on %s: %s", target["id"], exc)

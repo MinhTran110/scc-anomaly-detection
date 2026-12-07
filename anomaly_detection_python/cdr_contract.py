@@ -71,13 +71,24 @@ def validate_cdr(record: Mapping[str, Any]) -> dict[str, Any]:
         result_code=result_code,
         carrier=carrier,
     )
+    campaign_value = record.get("campaign_id")
+    if campaign_value in (None, "", "None", "NULL", "null"):
+        normalized["campaign_id"] = None
+    else:
+        try:
+            campaign_id = int(campaign_value)
+        except (TypeError, ValueError) as exc:
+            raise CDRValidationError("campaign_id must be a positive integer or NULL") from exc
+        if campaign_id <= 0:
+            raise CDRValidationError("campaign_id must be a positive integer or NULL")
+        normalized["campaign_id"] = campaign_id
     return normalized
 
 
 def serialize_cdr(record: Mapping[str, Any]) -> dict[str, str]:
     """Validate before Redis transport and use a stable string representation."""
     normalized = validate_cdr(record)
-    return {key: str(value) for key, value in normalized.items()}
+    return {key: "" if value is None else str(value) for key, value in normalized.items()}
 
 
 def deserialize_cdr(record: Mapping[str, Any]) -> dict[str, Any]:
