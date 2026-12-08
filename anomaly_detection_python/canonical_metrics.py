@@ -47,6 +47,30 @@ def metric_counts(records: Iterable[Mapping[str, Any]]) -> dict[str, int]:
     }
 
 
+def metric_rates(counts: Mapping[str, int]) -> dict[str, float | None]:
+    """Return explicitly named rates with a shared total-call denominator."""
+    total = counts.get("calls_total", 0)
+    technical = counts.get("technical_failures", counts.get("calls_failed", 0))
+    return {
+        "answer_rate": rate(counts.get("calls_answered", 0), total),
+        "connection_rate": rate(counts.get("calls_connected", 0), total),
+        "technical_failure_rate": rate(technical, total),
+        "business_failure_rate": rate(counts.get("business_failures", 0), total),
+        "unknown_result_rate": rate(counts.get("unknown_results", 0), total),
+    }
+
+
+def error_rates(error_counts: Mapping[str, int], total_calls: int, technical_failures: int) -> dict[str, dict[str, float | None]]:
+    """Separate error rate over all traffic from error share within failures."""
+    return {
+        code: {
+            "error_code_rate": rate(count, total_calls),
+            "error_code_share": rate(count, technical_failures),
+        }
+        for code, count in error_counts.items()
+    }
+
+
 def rate(numerator: int, denominator: int) -> float | None:
     """Return unavailable (None), not zero, when no denominator exists."""
     return numerator / denominator if denominator else None

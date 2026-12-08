@@ -102,6 +102,37 @@ def load_carrier_breakdown(writer: Any, start_time, end_time) -> pd.DataFrame:
     return _load_rollup(writer, query, (start_time, end_time), columns)
 
 
+def load_carrier_observation(writer: Any, start_time, end_time) -> pd.DataFrame:
+    """Load carrier totals and canonical outcomes for shadow observation."""
+    query = """
+        SELECT date_trunc('hour', start_time)
+               + floor(extract(minute FROM start_time) / 15) * interval '15 min' AS bucket_time,
+               COALESCE(NULLIF(trim(carrier), ''), 'UNKNOWN') AS carrier,
+               COUNT(*)::integer AS calls_total,
+               COUNT(*) FILTER (WHERE result_code = 'ANSWERED')::integer AS calls_answered,
+               COUNT(*) FILTER (WHERE result_code = ANY(%s))::integer AS calls_connected,
+               COUNT(*) FILTER (WHERE result_code = ANY(%s))::integer AS technical_failures,
+               COUNT(*) FILTER (WHERE result_code = ANY(%s))::integer AS business_failures,
+               COUNT(*) FILTER (WHERE result_code IS NOT NULL AND result_code <> ALL(%s))::integer AS unknown_results,
+               ROUND(AVG(duration)::numeric, 2) AS avg_duration,
+               COUNT(DISTINCT employee_id) FILTER (WHERE employee_id IS NOT NULL)::integer AS n_employees
+        FROM public.calls_stream
+        WHERE start_time >= %s AND start_time < %s
+        GROUP BY 1, 2
+        ORDER BY 1, 2
+    """
+    from result_mapping import BUSINESS_FAILURE_RESULTS, CONNECTED_RESULTS, KNOWN_RESULT_CODES, TECHNICAL_FAILURE_RESULTS
+    columns = ["bucket_time", "carrier", "calls_total", "calls_answered", "calls_connected",
+               "technical_failures", "business_failures", "unknown_results", "avg_duration", "n_employees"]
+    return _load_rollup(
+        writer,
+        query,
+        (list(CONNECTED_RESULTS), list(TECHNICAL_FAILURE_RESULTS), list(BUSINESS_FAILURE_RESULTS),
+         list(KNOWN_RESULT_CODES), start_time, end_time),
+        columns,
+    )
+
+
 def load_error_breakdown(writer: Any, start_time, end_time) -> pd.DataFrame:
     """Return technical failures at bucket + error-code grain from detail rows."""
     query = """
