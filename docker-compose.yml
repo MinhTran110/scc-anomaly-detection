@@ -102,7 +102,33 @@ services:
       - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
     restart: unless-stopped
 
+  # P1.5 isolated runtime smoke/shadow service. It is opt-in and does not
+  # start with the existing SCC services. Redis source integration is added
+  # only after the runtime smoke test and connector review pass.
+  bytewax:
+    build:
+      context: .
+      dockerfile: Dockerfile.bytewax
+    container_name: scc_bytewax
+    environment:
+      PYTHONUNBUFFERED: "1"
+      BYTEWAX_MODE: "smoke"
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      REDIS_STREAM_NAME: scc_call_stream
+      BYTEWAX_CONSUMER_GROUP: bytewax_shadow_v1
+    depends_on:
+      - redis
+    volumes:
+      - bytewax_shadow_output:/var/lib/bytewax/output
+      - bytewax_checkpoint:/var/lib/bytewax/checkpoint
+    profiles:
+      - p1_5
+    restart: "no"
+
 volumes:
   redis_data:
   postgres_data:
   grafana_data:
+  bytewax_shadow_output:
+  bytewax_checkpoint:

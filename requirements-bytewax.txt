@@ -1,0 +1,4 @@
+# P1.5 isolated Bytewax runtime. This file is intentionally separate from
+# the SCC producer/dashboard runtime requirements.
+bytewax==0.21.1
+redis==5.0.3

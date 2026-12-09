@@ -1,0 +1,20 @@
+FROM python:3.11-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PYTHONPATH=/app
+
+WORKDIR /app
+
+COPY requirements-bytewax.txt /app/
+RUN pip install --no-cache-dir -r requirements-bytewax.txt
+
+# Copy only pure contracts for the smoke/runtime boundary. Producer,
+# dashboard, Telegram and DB writer code are intentionally excluded.
+COPY anomaly_detection_python/cdr_contract.py /app/anomaly_detection_python/cdr_contract.py
+COPY anomaly_detection_python/result_mapping.py /app/anomaly_detection_python/result_mapping.py
+COPY anomaly_detection_python/canonical_metrics.py /app/anomaly_detection_python/canonical_metrics.py
+COPY anomaly_detection_python/p1_5_streaming_contract.py /app/anomaly_detection_python/p1_5_streaming_contract.py
+COPY streaming /app/streaming
+
+CMD ["python", "-m", "bytewax.run", "streaming.smoke_flow:flow"]
