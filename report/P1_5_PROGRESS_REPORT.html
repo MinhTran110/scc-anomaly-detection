@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<title>SCC Anomaly Detection - P1.5 Progress Report</title>
+<style>
+body{font-family:"Times New Roman",Times,serif;font-size:12pt;line-height:1.45;max-width:900px;margin:36px auto;color:#111}
+h1{text-align:center;font-size:20pt}h2{font-size:15pt;border-bottom:1px solid #777;margin-top:24px}
+h3{font-size:13pt}table{border-collapse:collapse;width:100%;margin:10px 0}th,td{border:1px solid #888;padding:6px;text-align:left;vertical-align:top}th{background:#eee}
+pre{background:#f4f4f4;border:1px solid #ddd;padding:8px;font-family:"Courier New",monospace;font-size:10pt;white-space:pre-wrap}
+</style>
+</head>
+<body>
+<h1>SCC Anomaly Detection</h1>
+<h1>P1.5 Progress and Validation Report</h1>
+<p style="text-align:center">Tổng hợp từ P0/P1.1–P1.4 đến P1.5 | 11/12/2026</p>
+
+<h2>1. Tóm tắt</h2>
+<p>SCC hiện vẫn vận hành trên pipeline Redis Streams, PostgreSQL raw CDR, SQL aggregation 15 phút, error detail, System anomaly và Carrier shadow detection. P1.5 bổ sung Bytewax như một Docker service độc lập, không thay đổi Python 3.14.4 hoặc SQL baseline.</p>
+<p>Bytewax đã chạy được với Python 3.11, Bytewax 0.21.1 và redis-py 5.0.3. Redis integration, stateful window output, recovery partition và idempotent output sau fault injection đã được kiểm chứng trong controlled/live shadow scopes.</p>
+<p><b>Kết luận:</b> Non-alerting analytics vẫn <b>NO-GO</b> vì live watermark finalization, late-event correction đầy đủ, SQL aggregate reconciliation và latency evidence chưa hoàn tất.</p>
+
+<h2>2. Những gì P0/P1.1–P1.4 đã hoàn thành</h2>
+<ul>
+<li>Lưu raw CDR trong <code>calls_stream</code> và SQL aggregate 15 phút trong <code>call_timeseries</code>.</li>
+<li>Error breakdown tại <code>call_timeseries_error_detail</code> theo bucket, carrier và error code.</li>
+<li>Canonical result mapping, System/Carrier/Error metrics và denominator Carrier từ toàn bộ CDR.</li>
+<li>Carrier shadow detection: Wilson lower bound, baseline, persistence, recovery và System correlation.</li>
+<li>Ground-truth/review và hardening contracts ở mức additive preparation.</li>
+<li>System detector, ML behavior và threshold hiện tại không bị thay đổi.</li>
+</ul>
+
+<h2>3. Kiến trúc hiện tại được audit</h2>
+<pre>scc_producer
+  ├─ validate_cdr()
+  ├─ XADD Redis: scc_call_stream
+  ├─ DBWriter.save_calls_batch() → calls_stream
+  └─ sync_timeseries_aggregation() → call_timeseries/detail
+
+Bytewax shadow:
+  Redis group riêng → custom source → stateful flow → JSONL/SQLite ledger → XACK</pre>
+<p><code>scc_aggregator_group</code> tồn tại nhưng không có consumer loop đang chạy làm persistence owner. Producer hiện ghi trực tiếp PostgreSQL và chạy SQL aggregation. Bytewax không dùng chung group này.</p>
+
+<h2>4. P1.5 runtime và Redis integration</h2>
+<table><tr><th>Hạng mục</th><th>Trạng thái</th></tr>
+<tr><td>SCC runtime</td><td>Python 3.14.4, giữ nguyên</td></tr>
+<tr><td>Bytewax runtime</td><td>Docker Python 3.11.17</td></tr>
+<tr><td>Bytewax/Redis client</td><td>0.21.1 / 5.0.3, PASS</td></tr>
+<tr><td>Redis Server</td><td>Dùng Redis hiện tại, không tạo instance mới</td></tr>
+<tr><td>Consumer group</td><td>Shadow group riêng, không dùng scc_aggregator_group</td></tr>
+<tr><td>Source</td><td>XREADGROUP, pending replay, XAUTOCLAIM, canonical CDR validation</td></tr>
+</table>
+<p>Đã có Dockerfile riêng, requirements riêng, Compose profile opt-in, output volume và checkpoint volume. Không có Telegram, Streamlit, PostgreSQL writer hoặc migration trong Bytewax image.</p>
+
+<h2>5. Stateful processing</h2>
+<ul>
+<li>Dùng <code>start_time</code> làm event time.</li>
+<li>Window tumbling 1 phút, 5 phút và 15 phút.</li>
+<li>System và Carrier observations; revision theo window.</li>
+<li>Cấu hình watermark/allowed lateness và phân loại <code>TOO_LATE_EVENT</code>.</li>
+<li>ACK theo source CDR: một CDR tạo nhiều observations nhưng chỉ có một ACK.</li>
+<li>SQLite source ledger lưu source message, call ID, payload hash, materialized và acked.</li>
+</ul>
+
+<h2>6. Recovery và fault injection</h2>
+<p>Bytewax recovery partition đã được khởi tạo bằng <code>init_db_dir()</code>. Worker A và worker B đã chạy trên cùng recovery directory/group cô lập; pending sau recovery về 0.</p>
+<p>Fault scenario quan trọng đã được chạy:</p>
+<pre>CDR → state/output → fsync → fault trước XACK
+Phase A: pending = 1, output = 6 observations
+Phase B: replay, pending = 0, output unique = 6
+ledger: materialized = 1, acked = 1</pre>
+<p>Lỗi duplicate output sau replay đã được phát hiện và sửa bằng source ledger/idempotency. Consistency model là at-least-once + idempotent state/output; chưa tuyên bố exactly-once.</p>
+
+<h2>7. Live validation</h2>
+<p>Đã chạy controlled live session với producer và Bytewax. Kết quả gần nhất:</p>
+<table><tr><th>Chỉ số</th><th>Kết quả</th></tr>
+<tr><td>Unique source CDR</td><td>1,910</td></tr>
+<tr><td>Analytics observations</td><td>21,874</td></tr>
+<tr><td>Window 1m / 5m / 15m</td><td>6,845 / 7,467 / 7,562</td></tr>
+<tr><td>System / Carrier observations</td><td>5,730 / 16,144</td></tr>
+<tr><td>Ledger rows materialized/acked</td><td>1,912 / 1,912</td></tr>
+<tr><td>PostgreSQL raw call ID match</td><td>1,913 / 1,913</td></tr>
+<tr><td>Shadow group pending trong phiên</td><td>0</td></tr>
+</table>
+<p>Phiên live chứng minh producer → Redis → Bytewax → stateful output → ledger → ACK và raw PostgreSQL matching. Dữ liệu producer là simulator/future-dated nên đây là validation kỹ thuật, không phải ground truth production.</p>
+
+<h2>8. Reconciliation và test</h2>
+<p>Fixture reconciliation đã PASS với:</p>
+<pre>Windows: 1m, 5m, 15m
+Scopes: SYSTEM, CARRIER, ERROR_CODE, CARRIER_ERROR
+Fixture records: 4
+Observations: 24
+Mismatch count: 0</pre>
+<p>Test suite gần nhất:</p>
+<pre>94 passed trước các bổ sung cuối
+Các lần chạy sau tiếp tục pass các test ledger/fault liên quan
+Python compile: passed
+Docker image build: passed
+git diff --check: passed</pre>
+
+<h2>9. Các phần còn chưa chốt</h2>
+<table><tr><th>Hạng mục</th><th>Trạng thái</th><th>Lý do</th></tr>
+<tr><td>Live watermark finalization</td><td>Chưa đóng</td><td>Có watermark field nhưng live sample chưa đủ finalized=true evidence.</td></tr>
+<tr><td>Live late correction</td><td>Chưa đóng</td><td>Pure logic PASS; chưa có late event controlled đi qua toàn bộ live flow và tạo revision đúng.</td></tr>
+<tr><td>SQL aggregate reconciliation</td><td>Chưa đóng</td><td>Raw PostgreSQL match PASS; chưa đối chiếu đầy đủ call_timeseries/detail theo mọi grain.</td></tr>
+<tr><td>Latency report</td><td>Chưa đóng</td><td>Đã có timestamp contract nhưng chưa có p50/p95/p99 live hoàn chỉnh.</td></tr>
+<tr><td>State retention</td><td>Chưa đóng</td><td>Cần giới hạn event/dedup state theo lateness và recovery horizon.</td></tr>
+<tr><td>Producer stability</td><td>Cần theo dõi</td><td>Producer từng exit 137; phiên live gần nhất chạy được nhưng cần theo dõi dài hơn.</td></tr>
+</table>
+
+<h2>10. An toàn và giới hạn</h2>
+<ul>
+<li>Không thay đổi Python 3.14.4 của SCC.</li>
+<li>Không thay thế SQL aggregation.</li>
+<li>Không ghi Bytewax vào PostgreSQL aggregate production.</li>
+<li>Không chạy migration P1.5.</li>
+<li>Không thay đổi System detector/ML threshold.</li>
+<li>Không bật Carrier production alert, Telegram alert mới hoặc Incident Management.</li>
+<li>Campaign streaming chưa tích hợp.</li>
+</ul>
+
+<h2>11. Kết luận</h2>
+<table><tr><th>Hạng mục</th><th>Trạng thái</th></tr>
+<tr><td>P1.5 planning/audit</td><td>PASS</td></tr>
+<tr><td>Docker runtime/Redis source</td><td>PASS có điều kiện</td></tr>
+<tr><td>Stateful windows và ACK boundary</td><td>PASS có điều kiện</td></tr>
+<tr><td>Recovery/fault ledger</td><td>PASS trong controlled test</td></tr>
+<tr><td>Fixture reconciliation</td><td>PASS</td></tr>
+<tr><td>Live watermark/finalization</td><td>CHƯA ĐÓNG</td></tr>
+<tr><td>Live late correction</td><td>CHƯA ĐÓNG</td></tr>
+<tr><td>Live SQL reconciliation</td><td>CHƯA ĐÓNG</td></tr>
+<tr><td>Live latency report</td><td>CHƯA ĐÓNG</td></tr>
+<tr><td>Non-alerting analytics</td><td><b>NO-GO</b></td></tr>
+</table>
+<p>P1.5 đã chứng minh được runtime, Redis integration, stateful output, recovery partition và idempotent output sau fault injection. SQL pipeline hiện tại tiếp tục là baseline. Chỉ nên chuyển sang non-alerting analytics sau khi hoàn tất live finalization, late correction, SQL aggregate reconciliation và latency evidence.</p>
+</body></html>

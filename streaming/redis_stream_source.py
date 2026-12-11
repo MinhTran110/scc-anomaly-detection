@@ -127,7 +127,10 @@ class RedisStreamSource(FixedPartitionedSource[RedisCDREnvelope, str]):
             self.host, self.port, self.db, for_part, self.group, consumer, last_id,
             self.batch_size, self.reclaim_idle_ms
         )
-        partition._pending_checked = pending_checked
+        # A fresh process must inspect/reclaim Redis pending entries even when
+        # Bytewax resumes a snapshot whose source state said pending was
+        # already checked by the previous process.
+        partition._pending_checked = False
         return partition
 
 

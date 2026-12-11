@@ -27,3 +27,9 @@ def test_live_flow_is_separate_from_default_smoke_flow():
     assert "smoke_flow" in compose
     assert "redis-shadow-source" in flow
     assert "JSONLAckSink" in flow
+
+
+def test_resume_starts_with_pending_recovery_check():
+    source = (ROOT / "streaming/redis_stream_source.py").read_text()
+    assert "partition._pending_checked = False" in source
+    assert "fresh process must inspect/reclaim" in source

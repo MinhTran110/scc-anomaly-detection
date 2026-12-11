@@ -13,5 +13,5 @@ def test_stateful_mapper_emits_one_result_envelope_per_source_cdr():
 
 def test_sink_acks_after_all_observations_are_written():
     source = (ROOT / "streaming/analytics_sink.py").read_text()
-    assert "for observation in value[\"observations\"]" in source
+    assert "for observation in observations" in source
     assert source.index("os.fsync") < source.index("self.client.xack")

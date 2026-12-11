@@ -22,5 +22,6 @@ op.output(
         os.getenv("REDIS_HOST", "redis"),
         int(os.getenv("REDIS_PORT", "6379")),
         int(os.getenv("REDIS_DB", "0")),
+        os.getenv("BYTEWAX_LEDGER_PATH", "/var/lib/bytewax/checkpoint/source_ledger.sqlite3"),
     ),
 )
