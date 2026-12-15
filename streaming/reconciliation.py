@@ -47,3 +47,9 @@ def compare_observations(expected: Iterable[WindowObservation], actual: Iterable
 
 def _key(item: WindowObservation) -> tuple[int, str, str, str | None]:
     return (item.window_minutes, item.window_start.isoformat(), item.scope, item.dimension)
+
+
+def compare_raw_to_observations(records: Iterable[Mapping[str, Any]], actual: Iterable[WindowObservation]) -> list[ReconciliationMismatch]:
+    """Build the independent raw baseline, then compare every required grain."""
+    expected = expected_observations(records)
+    return compare_observations(expected, actual)

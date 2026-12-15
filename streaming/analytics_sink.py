@@ -18,6 +18,7 @@ class AnalyticsSinkPartition(StatefulSinkPartition[dict, str]):
         self.ledger_path = Path(ledger_path); self.ledger_path.parent.mkdir(parents=True, exist_ok=True)
         self.ledger = sqlite3.connect(self.ledger_path)
         self.ledger.execute("CREATE TABLE IF NOT EXISTS source_ledger (source_message_id TEXT PRIMARY KEY, call_id TEXT NOT NULL, payload_hash TEXT NOT NULL, observations TEXT NOT NULL, materialized INTEGER NOT NULL DEFAULT 0, acked INTEGER NOT NULL DEFAULT 0)")
+        self.ledger.execute("CREATE TABLE IF NOT EXISTS source_archive (source_message_id TEXT PRIMARY KEY, call_id TEXT NOT NULL, payload_hash TEXT NOT NULL, observations TEXT NOT NULL, archive_batch TEXT NOT NULL)")
         self.ledger.commit()
         self.client = redis.Redis(host=host, port=port, db=db, decode_responses=True); self.client.ping()
 
@@ -36,6 +37,10 @@ class AnalyticsSinkPartition(StatefulSinkPartition[dict, str]):
                 payload_hash = hashlib.sha256(repr(sorted(envelope.cdr.items())).encode()).hexdigest()
                 observations = [dict(item) for item in value["observations"]]
                 row = self.ledger.execute("SELECT observations, materialized FROM source_ledger WHERE source_message_id=?", (source_id,)).fetchone()
+                archived = self.ledger.execute("SELECT 1 FROM source_archive WHERE source_message_id=?", (source_id,)).fetchone()
+                if archived:
+                    self._ack(envelope)
+                    continue
                 if row is None:
                     stored = json.dumps(observations, sort_keys=True, default=str)
                     self.ledger.execute("INSERT INTO source_ledger(source_message_id,call_id,payload_hash,observations) VALUES(?,?,?,?)", (source_id, str(envelope.cdr["call_id"]), payload_hash, stored))
@@ -66,9 +71,12 @@ class AnalyticsSinkPartition(StatefulSinkPartition[dict, str]):
                 # converge the ledger without rematerializing observations.
                 self.ledger.execute("UPDATE source_ledger SET acked=1 WHERE source_message_id=?", (source_id,))
                 self.ledger.commit()
-                self.client.xack(envelope.stream, envelope.group, envelope.message_id)
+                # Durable ACK intent: SET acked=1 is committed before Redis XACK.
+                self._ack(envelope)
 
     def snapshot(self): return "{}"
+    def _ack(self, envelope):
+        self.client.xack(envelope.stream, envelope.group, envelope.message_id)
     def close(self): self.client.close(); self.ledger.close()
 
 
