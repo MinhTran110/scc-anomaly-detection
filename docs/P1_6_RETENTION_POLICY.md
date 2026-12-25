@@ -1,5 +1,12 @@
 # P1.6 bounded state and retention policy
 
+## Scope status after 2026-12-17 audit
+
+**SIMPLIFY.** Retain only the minimum in-process/shadow ledger and replay
+recovery needed to validate Bytewax windows and late events. Do not turn this
+document into a formal enterprise retention, archive, compliance or lifecycle
+program. SQL remains the temporary validation baseline.
+
 Status: **implemented in isolated shadow path; cleanup/recovery evidence required before closure**.
 
 ## Rules

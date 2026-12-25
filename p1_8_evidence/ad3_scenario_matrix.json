@@ -1,0 +1,198 @@
+{
+  "status": "PASS",
+  "protocol": "ad3.scenario_matrix.v1",
+  "scenarios": [
+    "normal-stable",
+    "failure-burst-system",
+    "carrier-degradation",
+    "recovery"
+  ],
+  "label_taxonomy": [
+    "NORMAL",
+    "ANOMALY",
+    "REVIEW_REQUIRED",
+    "UNKNOWN",
+    "DATA_QUALITY",
+    "RECOVERY"
+  ],
+  "comparison": {
+    "static": {
+      "coverage": 7,
+      "excluded": 2,
+      "label_counts": {
+        "NORMAL": 5,
+        "ANOMALY": 2,
+        "REVIEW_REQUIRED": 1,
+        "RECOVERY": 1
+      },
+      "excluded_by_label": {
+        "REVIEW_REQUIRED": 1,
+        "RECOVERY": 1
+      },
+      "tp": 0,
+      "fp": 1,
+      "fn": 2,
+      "tn": 4,
+      "precision": 0.0,
+      "recall": 0.0,
+      "f1": null,
+      "false_positive_rate": 0.2,
+      "detection_delay_minutes": 840.0,
+      "status": "AVAILABLE"
+    },
+    "dynamic": {
+      "coverage": 7,
+      "excluded": 2,
+      "label_counts": {
+        "NORMAL": 5,
+        "ANOMALY": 2,
+        "REVIEW_REQUIRED": 1,
+        "RECOVERY": 1
+      },
+      "excluded_by_label": {
+        "REVIEW_REQUIRED": 1,
+        "RECOVERY": 1
+      },
+      "tp": 0,
+      "fp": 1,
+      "fn": 2,
+      "tn": 4,
+      "precision": 0.0,
+      "recall": 0.0,
+      "f1": null,
+      "false_positive_rate": 0.2,
+      "detection_delay_minutes": 315.0,
+      "status": "AVAILABLE"
+    },
+    "rows": 9
+  },
+  "delays": {
+    "failure-burst-system": {
+      "first_detection_delay_minutes": 300.0,
+      "persistence_delay_minutes": 315.0,
+      "detected": true,
+      "anomaly_buckets": 2
+    }
+  },
+  "delay_summary": {
+    "count": 2,
+    "p50": 0.0,
+    "p95": 0.0,
+    "max": 15.0
+  },
+  "recovery_metrics": {
+    "recovery_buckets": 1,
+    "recovered_buckets": 1,
+    "unresolved_buckets": 0,
+    "recovery_rate": 1.0,
+    "recovery_delay_minutes": {
+      "count": 1,
+      "mean": 15.0,
+      "max": 15.0
+    },
+    "status": "AVAILABLE"
+  },
+  "correction_metrics": {
+    "rows": 9,
+    "revised_rows": 1,
+    "provisional_candidates": 0,
+    "corrected_candidates": 1,
+    "decision_changes": 1,
+    "status": "AVAILABLE"
+  },
+  "rows": [
+    {
+      "bucket_time": "2027-01-26T09:00:00+00:00",
+      "static_candidate": false,
+      "dynamic_candidate": false,
+      "entity_type": "SYSTEM",
+      "ground_truth": "NORMAL",
+      "scenario_id": null,
+      "label_source": "SYNTHETIC_RULE"
+    },
+    {
+      "bucket_time": "2027-01-26T09:15:00+00:00",
+      "static_candidate": false,
+      "dynamic_candidate": false,
+      "entity_type": "SYSTEM",
+      "ground_truth": "ANOMALY",
+      "scenario_id": "failure-burst-system",
+      "label_source": "SYNTHETIC_RULE"
+    },
+    {
+      "bucket_time": "2027-01-26T09:30:00+00:00",
+      "static_candidate": false,
+      "dynamic_candidate": false,
+      "entity_type": "SYSTEM",
+      "ground_truth": "ANOMALY",
+      "scenario_id": "failure-burst-system",
+      "label_source": "SYNTHETIC_RULE"
+    },
+    {
+      "bucket_time": "2027-01-26T14:00:00+00:00",
+      "static_candidate": false,
+      "dynamic_candidate": false,
+      "entity_type": "SYSTEM",
+      "ground_truth": "NORMAL",
+      "scenario_id": null,
+      "label_source": "SYNTHETIC_RULE"
+    },
+    {
+      "bucket_time": "2027-01-26T14:15:00+00:00",
+      "static_candidate": false,
+      "dynamic_candidate": true,
+      "entity_type": "SYSTEM",
+      "ground_truth": "REVIEW_REQUIRED",
+      "scenario_id": "carrier-degradation",
+      "label_source": "SYNTHETIC_RULE",
+      "persistent_candidate": false,
+      "revision_count": 1,
+      "provisional_candidate": false,
+      "corrected_candidate": true
+    },
+    {
+      "bucket_time": "2027-01-26T14:30:00+00:00",
+      "static_candidate": false,
+      "dynamic_candidate": true,
+      "entity_type": "SYSTEM",
+      "ground_truth": "NORMAL",
+      "scenario_id": null,
+      "label_source": "SYNTHETIC_RULE",
+      "persistent_candidate": true
+    },
+    {
+      "bucket_time": "2027-01-26T23:00:00+00:00",
+      "static_candidate": false,
+      "dynamic_candidate": false,
+      "entity_type": "SYSTEM",
+      "ground_truth": "RECOVERY",
+      "scenario_id": null,
+      "label_source": "SYNTHETIC_RULE",
+      "recovery_status": "RECOVERED",
+      "recovery_delay_minutes": 15
+    },
+    {
+      "bucket_time": "2027-01-26T23:15:00+00:00",
+      "static_candidate": true,
+      "dynamic_candidate": false,
+      "entity_type": "SYSTEM",
+      "ground_truth": "NORMAL",
+      "scenario_id": null,
+      "label_source": "SYNTHETIC_RULE"
+    },
+    {
+      "bucket_time": "2027-01-26T23:30:00+00:00",
+      "static_candidate": false,
+      "dynamic_candidate": false,
+      "entity_type": "SYSTEM",
+      "ground_truth": "NORMAL",
+      "scenario_id": null,
+      "label_source": "SYNTHETIC_RULE"
+    }
+  ],
+  "limitations": [
+    "Synthetic labels only; no production accuracy claim.",
+    "Event-time delay, not wall-clock latency.",
+    "Static and dynamic outputs remain offline."
+  ]
+}

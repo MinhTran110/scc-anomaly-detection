@@ -20,7 +20,8 @@ KNOWN = TECHNICAL | CONNECTED | BUSINESS | {"DROP_TRAFFIC"}
 
 
 def aggregate_mapper(previous: dict[str, Any] | None, item: RedisCDREnvelope):
-    state = dict(previous or {"events": {}, "max_event_time": None, "revisions": {}, "too_late": [], "window_counts": {}})
+    state = dict(previous or {"events": {}, "max_event_time": None, "revisions": {}, "too_late": [], "window_counts": {}, "finalized_keys": {}})
+    state.setdefault("finalized_keys", {})
     call_id = str(item.cdr["call_id"])
     if call_id in state["events"]:
         return state, []
@@ -55,10 +56,10 @@ def aggregate_mapper(previous: dict[str, Any] | None, item: RedisCDREnvelope):
             prior_count = state["window_counts"].get(key)
             current_count = len(rows)
             state["window_counts"][key] = current_count
+            finalized = end <= watermark
             if is_late or prior_count is not None and prior_count != current_count:
                 kind, classification = "CORRECTION", "LATE_CORRECTION"
             else:
-                finalized = end <= watermark
                 kind = "FINALIZED" if finalized else "PROVISIONAL"
                 classification = kind
             observations.append({
@@ -88,6 +89,37 @@ def aggregate_mapper(previous: dict[str, Any] | None, item: RedisCDREnvelope):
                 key = f"{minutes}|{start.isoformat()}|{scope}|{dimension}"
                 revision = int(state["revisions"].get(key, 0)); state["revisions"][key] = revision + 1
                 observations.append({"kind": "ERROR_GRAIN", "classification": "CORRECTION" if is_late else "PROVISIONAL", "window_minutes": minutes, "window_start": start.isoformat(), "window_end": datetime.fromtimestamp(end, timezone.utc).isoformat(), "scope": scope, "dimension": dimension, "calls_total": len(rows), "error_count": len(rows), "technical_failures": len(rows), "revision": revision, "watermark": datetime.fromtimestamp(watermark, timezone.utc).isoformat(), "allowed_lateness_seconds": allowed_lateness, "finalized": end <= watermark, "arrival_lag_seconds": (item.received_at - event_time).total_seconds(), "received_at": item.received_at.isoformat()})
+    # Watermark advancement must emit finalization even when no new CDR falls
+    # in an already-closed window. This is deliberately an output sweep, not
+    # a second source of metrics: rows are rebuilt from the same event state.
+    for key, current_count in list(state["window_counts"].items()):
+        minutes_s, start_s, scope, dimension_s = key.split("|", 3)
+        minutes = int(minutes_s)
+        start = datetime.fromisoformat(start_s)
+        end_dt = start + timedelta(minutes=minutes)
+        if end_dt.timestamp() > watermark or key in state["finalized_keys"]:
+            continue
+        rows = _rows_for_key(state["events"].values(), start, end_dt, scope, None if dimension_s == "None" else dimension_s)
+        if not rows:
+            continue
+        revision = int(state["revisions"].get(key, 0))
+        state["revisions"][key] = revision + 1
+        state["finalized_keys"][key] = revision
+        observations.append({
+            "kind": "FINALIZED", "classification": "FINALIZED", "window_minutes": minutes,
+            "window_start": start.isoformat(), "window_end": end_dt.isoformat(),
+            "scope": scope, "dimension": None if dimension_s == "None" else dimension_s,
+            "calls_total": len(rows),
+            "calls_answered": sum(r.get("result_code") == "ANSWERED" for r in rows),
+            "calls_connected": sum(r.get("result_code") in CONNECTED for r in rows),
+            "technical_failures": sum(r.get("result_code") in TECHNICAL for r in rows),
+            "business_failures": sum(r.get("result_code") in BUSINESS for r in rows),
+            "unknown_results": sum(r.get("result_code") not in KNOWN for r in rows),
+            "revision": revision, "watermark": datetime.fromtimestamp(watermark, timezone.utc).isoformat(),
+            "allowed_lateness_seconds": allowed_lateness, "finalized": True,
+            "arrival_lag_seconds": (item.received_at - event_time).total_seconds(),
+            "received_at": item.received_at.isoformat(),
+        })
     safety = timedelta(seconds=float(os.getenv("BYTEWAX_RECOVERY_SAFETY_MARGIN_SECONDS", "3600")))
     state["retention_last_cleanup"] = cleanup_aggregation_state(
         state, watermark=datetime.fromtimestamp(watermark, timezone.utc),
@@ -104,3 +136,15 @@ def _groups(events, start, end):
     carriers = sorted({str(row.get("carrier") or "UNKNOWN") for row in rows})
     for carrier in carriers:
         yield "CARRIER", carrier, [row for row in rows if str(row.get("carrier") or "UNKNOWN") == carrier]
+
+
+def _rows_for_key(events, start, end, scope, dimension):
+    rows = list(events)
+    rows = [row for row in rows if start <= datetime.fromisoformat(str(row["start_time"]).replace("Z", "+00:00")).astimezone(timezone.utc) < end]
+    if scope == "SYSTEM": return rows
+    if scope == "CARRIER": return [row for row in rows if str(row.get("carrier") or "UNKNOWN") == dimension]
+    if scope == "ERROR_CODE": return [row for row in rows if str(row.get("result_code")) == dimension]
+    if scope == "CARRIER_ERROR":
+        carrier, code = dimension.split("|", 1)
+        return [row for row in rows if str(row.get("carrier") or "UNKNOWN") == carrier and str(row.get("result_code")) == code]
+    return []

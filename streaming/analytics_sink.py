@@ -10,6 +10,8 @@ from pathlib import Path
 
 import redis
 from bytewax.outputs import FixedPartitionedSink, StatefulSinkPartition
+from .shadow_store import ShadowObservationStore
+from .time_semantics import time_telemetry
 
 
 class AnalyticsSinkPartition(StatefulSinkPartition[dict, str]):
@@ -17,6 +19,7 @@ class AnalyticsSinkPartition(StatefulSinkPartition[dict, str]):
         self.path = Path(path); self.path.parent.mkdir(parents=True, exist_ok=True)
         self.ledger_path = Path(ledger_path); self.ledger_path.parent.mkdir(parents=True, exist_ok=True)
         self.ledger = sqlite3.connect(self.ledger_path)
+        self.shadow_store = ShadowObservationStore(os.getenv("BYTEWAX_SHADOW_STORE_PATH", str(self.ledger_path.with_name("shadow.sqlite3"))))
         self.ledger.execute("CREATE TABLE IF NOT EXISTS source_ledger (source_message_id TEXT PRIMARY KEY, call_id TEXT NOT NULL, payload_hash TEXT NOT NULL, observations TEXT NOT NULL, materialized INTEGER NOT NULL DEFAULT 0, acked INTEGER NOT NULL DEFAULT 0)")
         self.ledger.execute("CREATE TABLE IF NOT EXISTS source_archive (source_message_id TEXT PRIMARY KEY, call_id TEXT NOT NULL, payload_hash TEXT NOT NULL, observations TEXT NOT NULL, archive_batch TEXT NOT NULL)")
         self.ledger.commit()
@@ -57,10 +60,18 @@ class AnalyticsSinkPartition(StatefulSinkPartition[dict, str]):
                     if fault == "before_output":
                         raise RuntimeError("controlled fault before output")
                     written_at = datetime.now(timezone.utc).isoformat()
+                    pending_shadow = []
                     for observation in observations:
+                        output_written_at = datetime.now(timezone.utc).isoformat()
                         output = dict(observation)
                         output.update({"source_message_id": source_id, "call_id": int(envelope.cdr["call_id"]), "payload_hash": payload_hash, "processed_at": written_at})
+                        output.update(time_telemetry({**envelope.cdr, "received_at": envelope.received_at.isoformat()}, processed_at=written_at, output_written_at=output_written_at))
+                        output["output_written_at"] = output_written_at
                         handle.write(json.dumps(output, sort_keys=True, default=str) + "\n")
+                        stored_observation = dict(observation)
+                        stored_observation.update({"processed_at": written_at, "output_written_at": output_written_at, "event_time_quality": output["event_time_quality"], "event_time_delay_seconds": output["event_time_delay_seconds"], "processing_duration_seconds": output["processing_duration_seconds"], "persistence_duration_seconds": output["persistence_duration_seconds"], "end_to_end_duration_seconds": output["end_to_end_duration_seconds"], "latency_interpretation": output["latency_interpretation"]})
+                        pending_shadow.append((stored_observation, source_id, written_at))
+                    self.shadow_store.put_many(pending_shadow)
                     handle.flush(); os.fsync(handle.fileno())
                     if fault in {"after_fsync_before_ack", "after_fsync_before_ledger"}:
                         raise RuntimeError("controlled fault after fsync before ledger/ACK")
@@ -77,7 +88,7 @@ class AnalyticsSinkPartition(StatefulSinkPartition[dict, str]):
     def snapshot(self): return "{}"
     def _ack(self, envelope):
         self.client.xack(envelope.stream, envelope.group, envelope.message_id)
-    def close(self): self.client.close(); self.ledger.close()
+    def close(self): self.client.close(); self.ledger.close(); self.shadow_store.close()
 
 
 class AnalyticsSink(FixedPartitionedSink[dict, str]):

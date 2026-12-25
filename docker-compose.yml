@@ -54,6 +54,36 @@ services:
       - ./.streamlit:/root/.streamlit
     restart: always
 
+  # Read-only API adapter for the parallel React frontend. This service only
+  # reads existing PostgreSQL/Redis state and does not alter the official
+  # SQL aggregation, ingestion, alerting or Bytewax boundaries.
+  read_only_api:
+    image: scc_test_app:latest
+    container_name: scc_read_only_api
+    command: ["python", "-m", "api.read_only_api"]
+    ports:
+      - "127.0.0.1:8001:8001"
+    environment:
+      - API_HOST=0.0.0.0
+      - API_PORT=8001
+      - DB_HOST=db
+      - DB_PORT=5432
+      - DB_NAME=scc_calls
+      - DB_USER=postgres
+      - DB_PASSWORD=postgrespassword
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - API_ALLOW_ORIGIN=http://localhost:5173
+    depends_on:
+      - redis
+      - db
+    volumes:
+      - ./api:/app/api:ro
+      - ./shared_dashboard_queries.py:/app/shared_dashboard_queries.py:ro
+      - ./streaming:/app/streaming:ro
+      - bytewax_shadow_output:/var/lib/bytewax/output:ro
+    restart: unless-stopped
+
   # 4. Mock Call Generator (Producer đẩy dữ liệu vào Redis Stream & PostgreSQL)
   producer:
     image: scc_test_app:latest
@@ -117,11 +147,34 @@ services:
       REDIS_PORT: "6379"
       REDIS_STREAM_NAME: scc_call_stream
       BYTEWAX_CONSUMER_GROUP: bytewax_shadow_v1
+      BYTEWAX_SHADOW_STORE_PATH: /var/lib/bytewax/output/shadow.sqlite3
     depends_on:
       - redis
     volumes:
       - bytewax_shadow_output:/var/lib/bytewax/output
       - bytewax_checkpoint:/var/lib/bytewax/checkpoint
+    profiles:
+      - p1_5
+    restart: "no"
+
+  # Read-only shadow observation API. It is isolated from official SQL
+  # analytics and is not started by the default Compose profile.
+  bytewax_shadow_api:
+    build:
+      context: .
+      dockerfile: Dockerfile.bytewax
+    container_name: scc_bytewax_shadow_api
+    command: ["python", "-m", "api.shadow_api"]
+    environment:
+      SHADOW_API_HOST: 0.0.0.0
+      SHADOW_API_PORT: "8002"
+      BYTEWAX_STORE_PATH: /var/lib/bytewax/output/shadow.sqlite3
+    ports:
+      - "127.0.0.1:8002:8002"
+    volumes:
+      - bytewax_shadow_output:/var/lib/bytewax/output
+      - ./api:/app/api:ro
+      - ./streaming:/app/streaming:ro
     profiles:
       - p1_5
     restart: "no"

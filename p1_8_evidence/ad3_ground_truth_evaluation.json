@@ -1,0 +1,58 @@
+{
+  "status": "PASS",
+  "mode": "OFFLINE_SHADOW_ONLY",
+  "protocol": "ad3.ground_truth.v1",
+  "training_bucket_count": 3,
+  "evaluation_bucket_count": 2,
+  "metrics": {
+    "coverage": 2,
+    "excluded": 0,
+    "tp": 1,
+    "fp": 0,
+    "fn": 0,
+    "tn": 1,
+    "precision": 1.0,
+    "recall": 1.0,
+    "f1": 1.0,
+    "false_positive_rate": 0.0,
+    "detection_delay_minutes": 0.0,
+    "status": "AVAILABLE"
+  },
+  "labels": [
+    {
+      "bucket_time": "2027-01-26T09:00:00+00:00",
+      "calls_total": 20,
+      "technical_failures": 0,
+      "failure_rate": 0.0,
+      "status": "CANDIDATE",
+      "threshold": 0.08,
+      "baseline_mean_failure_rate": 0.05,
+      "baseline_mean_stddev": 0.0,
+      "z": 2.0,
+      "hour": 9,
+      "day_of_week": 1,
+      "candidate_status": "OBSERVED_NORMAL",
+      "ground_truth": "NORMAL"
+    },
+    {
+      "bucket_time": "2027-01-26T09:15:00+00:00",
+      "calls_total": 20,
+      "technical_failures": 20,
+      "failure_rate": 1.0,
+      "status": "CANDIDATE",
+      "threshold": 0.08,
+      "baseline_mean_failure_rate": 0.05,
+      "baseline_mean_stddev": 0.0,
+      "z": 2.0,
+      "hour": 9,
+      "day_of_week": 1,
+      "candidate_status": "CANDIDATE_DYNAMIC_FAILURE",
+      "ground_truth": "ANOMALY"
+    }
+  ],
+  "limitations": [
+    "Ground truth is synthetic and does not represent production accuracy.",
+    "Candidate output is not promoted to P1.4 or runtime alerting.",
+    "Detection delay is event-time bucket delay, not ingestion latency."
+  ]
+}

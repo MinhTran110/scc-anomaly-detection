@@ -1,5 +1,17 @@
 # P1.3 Campaign Aggregation Implementation Plan
 
+## Scope status after 2026-12-17 audit
+
+**KEEP / FINISH, narrowly.** Campaign identity, reproducible campaign
+fixtures, campaign/error dimensions and campaign reconciliation are part of
+Data Diversity & Data Engineering. Finish only when the raw campaign mapping
+is verified and the existing runtime schema/contract supports it.
+
+**DEFER.** Campaign-specific anomaly alerts, campaign ownership/activity
+frameworks and any enterprise campaign governance are outside the approved
+scope. Do not infer campaign activity from no calls and do not add a second
+analytics pipeline.
+
 ## Recommendation before implementation
 
 Do not add a campaign aggregate table yet. First resolve the raw contract gap:

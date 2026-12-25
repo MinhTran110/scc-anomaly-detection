@@ -1,5 +1,12 @@
 # WS4.2 Closure Audit
 
+## Scope reset — 2026-12-17
+
+WS4.2 remains a completed offline dataset/evaluation foundation. It is kept as
+input to synthetic ground-truth evaluation and later HST/ADWIN research. It
+does not authorize online scoring, production alerts, Bytewax ML promotion or
+enterprise ML governance. No completed WS4 work is to be rebuilt.
+
 **Decision:** offline dataset/evaluation foundation is closed for the current scope. HST may proceed to a separately reviewed implementation phase. No HST, ADWIN, Learning Controller, model training, online scoring, Bytewax ML integration, SQL/Dashboard change or production activation is included here.
 
 ## 1. Dataset manifest and provenance

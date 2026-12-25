@@ -1,5 +1,18 @@
 # P1.2 Implementation Plan
 
+## Scope status after 2026-12-17 audit
+
+**KEEP / FINISH.** P1.2 remains the minimum data-engineering foundation for
+carrier/error dimensions, raw-to-aggregate reconciliation and root-cause
+drill-down. Keep the existing detail-table approach and canonical mappings.
+
+**SIMPLIFY.** Do not add a second persisted rollup, carrier catalog, enterprise
+ownership model, formal retention system or observability/SLA layer. SQL is a
+temporary validation baseline, not a permanent duplicate processing pipeline.
+
+Any older wording that implies expansion into additional governance or
+production-readiness work is superseded by this scope boundary.
+
 ## Scope and P1.1 baseline
 
 This review is read-only. No source, database or migration was changed and no

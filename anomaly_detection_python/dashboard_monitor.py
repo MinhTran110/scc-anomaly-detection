@@ -48,6 +48,75 @@ ImageFile.LOAD_TRUNCATED_IMAGES = True
 
 SYSTEM_ERRORS = TECHNICAL_FAILURE_RESULTS
 
+
+def _load_shadow_evidence(filename: str):
+    """Load a local offline/shadow artifact without affecting runtime paths."""
+    path = Path(__file__).resolve().parent.parent / "p1_8_evidence" / filename
+    try:
+        with path.open("r", encoding="utf-8") as handle:
+            return json.load(handle), None
+    except (OSError, ValueError) as exc:
+        return None, str(exc)
+
+
+def render_shadow_analytics(text_main: str, text_muted: str, card_bg: str, border_col: str) -> None:
+    """Render AD-2/AD-3/ML/HST artifacts as explicitly non-production evidence."""
+    st.subheader("Shadow Analytics Evidence")
+    st.caption("Offline/shadow-only evidence. Không thay đổi P1.4, threshold production, HST, ADWIN hoặc alerting.")
+    baseline, baseline_error = _load_shadow_evidence("ad2_temporal_baseline.json")
+    comparison, comparison_error = _load_shadow_evidence("comparative_detection_audit.json")
+    evaluation, evaluation_error = _load_shadow_evidence("ad3_ground_truth_evaluation.json")
+    scenario, scenario_error = _load_shadow_evidence("ad3_scenario_matrix.json")
+
+    status_cols = st.columns(4)
+    status_cols[0].metric("AD-2 baseline", "PASS" if baseline else "UNAVAILABLE")
+    status_cols[1].metric("AD-3 labels", "PASS" if evaluation else "UNAVAILABLE")
+    status_cols[2].metric("ML artifact", "RECORDED" if comparison else "UNAVAILABLE")
+    status_cols[3].metric("HST", "OFFLINE" if comparison else "UNAVAILABLE")
+
+    tab_baseline, tab_compare, tab_eval = st.tabs(["Temporal Baseline", "Detector Comparison", "Evaluation"])
+    with tab_baseline:
+        if baseline:
+            st.write(f"Event time: `{baseline.get('event_time_field', 'start_time')}` | Bucket: `{baseline.get('bucket_minutes', 15)}m` | Mode: `OFFLINE_SHADOW_ONLY`")
+            hour_profiles = baseline.get("hour_of_day", {})
+            rows = []
+            for hour, profile in sorted(hour_profiles.items(), key=lambda item: int(item[0])):
+                volume = profile.get("volume", {})
+                failures = profile.get("failure_rate", {})
+                rows.append({"Hour": int(hour), "Samples": volume.get("sample_count"), "Volume mean": volume.get("mean"), "Volume p95": volume.get("p95"), "Failure mean": failures.get("mean"), "Failure p95": failures.get("p95"), "Status": failures.get("status")})
+            if rows:
+                st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+        else:
+            st.warning(f"Temporal baseline unavailable: {baseline_error}")
+    with tab_compare:
+        if comparison:
+            artifact = comparison.get("isolation_forest_artifact", {})
+            st.write("Isolation Forest artifact")
+            st.json({key: artifact.get(key) for key in ("model_type", "n_features_in", "n_estimators", "contamination", "random_state", "max_samples", "model_sha256")})
+            paths = comparison.get("comparison", {}).get("paths", {})
+            comparison_rows = []
+            for name, result in paths.items():
+                comparison_rows.append({"Path": name, "Status": result.get("status"), "Precision": result.get("precision"), "Recall": result.get("recall"), "F1": result.get("f1"), "FP": result.get("fp"), "FN": result.get("fn")})
+            if comparison_rows:
+                st.dataframe(pd.DataFrame(comparison_rows), use_container_width=True, hide_index=True)
+            st.info("ML_IF_ONLY và ML_ENGINE_FULL được audit riêng; đây chưa phải production promotion.")
+        else:
+            st.warning(f"Comparative evidence unavailable: {comparison_error}")
+    with tab_eval:
+        if evaluation:
+            metrics = evaluation.get("metrics", {})
+            st.dataframe(pd.DataFrame([{
+                "Coverage": metrics.get("coverage"), "TP": metrics.get("tp"), "FP": metrics.get("fp"), "FN": metrics.get("fn"), "TN": metrics.get("tn"), "Precision": metrics.get("precision"), "Recall": metrics.get("recall"), "F1": metrics.get("f1"), "FPR": metrics.get("false_positive_rate"), "Detection delay (event min)": metrics.get("detection_delay_minutes")
+            }]), use_container_width=True, hide_index=True)
+        else:
+            st.warning(f"Evaluation evidence unavailable: {evaluation_error}")
+        if scenario:
+            recovery = scenario.get("recovery_metrics", {})
+            st.write("Recovery metrics (separate from NORMAL/ANOMALY confusion metrics)")
+            st.json(recovery)
+        elif scenario_error:
+            st.caption(f"Scenario matrix unavailable: {scenario_error}")
+
 st.set_page_config(
     page_title="SCC Outbound - Telecom NOC & Anomaly System",
     page_icon="📞",
@@ -653,9 +722,16 @@ def _read_stream_snapshot(path_str, mtime, size):
         return pd.DataFrame()
 
 def load_data_with_db_fallback():
-    """Đọc dữ liệu từ file đệm buffer CSV; nếu file lỗi hoặc trống, tự động query trực tiếp từ PostgreSQL."""
+    """Load dashboard data, with PostgreSQL as an explicit staging canonical mode.
+
+    The active legacy dashboard keeps its historical CSV-first behavior. A
+    separate staging runtime sets ``DASHBOARD_DATA_SOURCE=postgres`` to skip
+    the CSV and seed fallbacks without changing Producer or the active
+    Streamlit container.
+    """
     df = None
-    if STREAM_FILE.exists() and STREAM_FILE.stat().st_size >= 100:
+    postgres_only = os.getenv("DASHBOARD_DATA_SOURCE", "csv").lower() == "postgres"
+    if not postgres_only and STREAM_FILE.exists() and STREAM_FILE.stat().st_size >= 100:
         try:
             stat = STREAM_FILE.stat()
             df = _read_stream_snapshot(str(STREAM_FILE), stat.st_mtime, stat.st_size)
@@ -674,15 +750,16 @@ def load_data_with_db_fallback():
                 with conn.cursor() as cur:
                     df = load_calls_from_db(writer)
                     if len(df) >= 2:
-                        try:
-                            df.to_csv(STREAM_FILE, index=False)
-                        except Exception:
-                            pass
+                        if not postgres_only:
+                            try:
+                                df.to_csv(STREAM_FILE, index=False)
+                            except Exception:
+                                pass
                         return df
     except Exception as e:
         logging.warning(f"Fallback PostgreSQL query error: {e}")
 
-    if SEED_FILE.exists():
+    if not postgres_only and SEED_FILE.exists():
         try:
             df = pd.read_csv(SEED_FILE)
             if len(df) >= 2:
@@ -2392,6 +2469,8 @@ def render_live_monitoring_fragment():
         )
 
     elif nav_choice == "Analytics":
+        render_shadow_analytics(text_main, text_muted, card_bg, border_col)
+        st.divider()
         completed_today_slice = completed_buckets if is_realtime_mode else None
         dyn_hourly_stats, tot_hist_days, tot_hist_buckets = compute_dynamic_seasonality_and_risk(
             past_days_ts, completed_today_slice

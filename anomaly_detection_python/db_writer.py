@@ -93,7 +93,9 @@ class DBWriter:
                 "user": db1_user,
                 "password": db1_pass,
                 "conn": None,
-                "initialized": False
+                "initialized": False,
+                "campaign_aggregation_available": None,
+                "campaign_deferred_warning_emitted": False,
             }
         ]
 
@@ -114,7 +116,9 @@ class DBWriter:
                 "user": db2_user,
                 "password": db2_pass,
                 "conn": None,
-                "initialized": False
+                "initialized": False,
+                "campaign_aggregation_available": None,
+                "campaign_deferred_warning_emitted": False,
             })
 
         logging.info(f"🔌 [DBWriter] Đã kích hoạt cơ chế ghi song song {len(self.targets)} Database mục tiêu.")
@@ -285,38 +289,15 @@ class DBWriter:
         # rows remain nullable and are handled by the migration/recovery path.
         records = [validate_cdr(record) for record in records]
 
-        query_stream = """
-        INSERT INTO public.calls_stream
-            (call_id, start_time, end_time, duration, result_code, carrier, employee_id, campaign_id)
-        VALUES %s
-        ON CONFLICT (call_id) DO NOTHING;
-        """
-        data_tuples_stream = [
-            (
-                _safe_int(r.get("call_id")),
-                r["start_time"],
-                r["end_time"],
-                r["duration"],
-                r["result_code"],
-                r["carrier"],
-                _safe_int(r.get("employee_id")),
-                _safe_int(r.get("campaign_id")) if r.get("campaign_id") is not None else None,
-            )
-            for r in records
-        ]
-
-        def payload(record):
+        def payload(record, has_campaign_column=True):
             """Return the fields whose identity is defined by call_id."""
-            return (
+            base = (
                 record["start_time"], record["end_time"], record["duration"],
                 record["result_code"], record["carrier"], record["employee_id"],
-                record.get("campaign_id"),
             )
-
-        incoming = {
-            _safe_int(record.get("call_id")): payload(record)
-            for record in records
-        }
+            if has_campaign_column:
+                return base + (record.get("campaign_id"),)
+            return base
 
         success_count = 0
         self.last_batch_status = {}
@@ -327,8 +308,49 @@ class DBWriter:
                 continue
             try:
                 with conn.cursor() as cur:
+                    # Older runtime databases intentionally do not have the
+                    # proposed campaign column.  Detect that shape and keep
+                    # the raw CDR write compatible without altering schema.
+                    cur.execute(
+                        """
+                        SELECT EXISTS (
+                            SELECT 1 FROM information_schema.columns
+                            WHERE table_schema = 'public'
+                              AND table_name = 'calls_stream'
+                              AND column_name = 'campaign_id'
+                        )
+                        """
+                    )
+                    has_campaign_column = bool(cur.fetchone()[0])
+                    if has_campaign_column:
+                        query_stream = """
+                        INSERT INTO public.calls_stream
+                            (call_id, start_time, end_time, duration, result_code, carrier, employee_id, campaign_id)
+                        VALUES %s ON CONFLICT (call_id) DO NOTHING;
+                        """
+                        data_tuples_stream = [
+                            (_safe_int(r.get("call_id")), r["start_time"], r["end_time"], r["duration"],
+                             r["result_code"], r["carrier"], _safe_int(r.get("employee_id")),
+                             _safe_int(r.get("campaign_id")) if r.get("campaign_id") is not None else None)
+                            for r in records
+                        ]
+                    else:
+                        query_stream = """
+                        INSERT INTO public.calls_stream
+                            (call_id, start_time, end_time, duration, result_code, carrier, employee_id)
+                        VALUES %s ON CONFLICT (call_id) DO NOTHING;
+                        """
+                        data_tuples_stream = [
+                            (_safe_int(r.get("call_id")), r["start_time"], r["end_time"], r["duration"],
+                             r["result_code"], r["carrier"], _safe_int(r.get("employee_id")))
+                            for r in records
+                        ]
+                    incoming = {
+                        _safe_int(record.get("call_id")): payload(record, has_campaign_column)
+                        for record in records
+                    }
                     campaign_ids = sorted({r["campaign_id"] for r in records if r.get("campaign_id") is not None})
-                    if campaign_ids:
+                    if campaign_ids and has_campaign_column:
                         cur.execute("SELECT campaign_id FROM public.campaigns WHERE campaign_id = ANY(%s)", (campaign_ids,))
                         known_campaigns = {int(row[0]) for row in cur.fetchall()}
                         invalid_campaigns = sorted(set(campaign_ids) - known_campaigns)
@@ -341,15 +363,10 @@ class DBWriter:
                     # Detect conflicting replays before ON CONFLICT handling.
                     # An identical payload is an idempotent retry; a different
                     # payload for the same call_id is a data-integrity error.
-                    cur.execute(
-                        """
-                        SELECT call_id, start_time, end_time, duration,
-                               result_code, carrier, employee_id, campaign_id
-                        FROM public.calls_stream
-                        WHERE call_id = ANY(%s)
-                        """,
-                        (list(incoming.keys()),),
-                    )
+                    existing_columns = "call_id, start_time, end_time, duration, result_code, carrier, employee_id"
+                    if has_campaign_column:
+                        existing_columns += ", campaign_id"
+                    cur.execute(f"SELECT {existing_columns} FROM public.calls_stream WHERE call_id = ANY(%s)", (list(incoming.keys()),))
                     existing = {
                         int(row[0]): (
                             str(row[1]) if row[1] is not None else "",
@@ -358,7 +375,7 @@ class DBWriter:
                             str(row[4]) if row[4] is not None else "UNKNOWN",
                             str(row[5]) if row[5] is not None else "VIETTEL",
                             int(row[6]) if row[6] is not None else 0,
-                            int(row[7]) if row[7] is not None else None,
+                            *(([int(row[7]) if row[7] is not None else None]) if has_campaign_column else []),
                         )
                         for row in cur.fetchall()
                     }
@@ -451,6 +468,8 @@ class DBWriter:
             conn = self._get_target_connection(target)
             if not conn:
                 continue
+            if not self._campaign_aggregation_available(target, conn):
+                return True
             try:
                 with conn.cursor() as cur:
                     cur.execute("DELETE FROM public.call_timeseries_campaign WHERE bucket_time = ANY(%s::timestamp[])", (buckets,))
@@ -494,7 +513,31 @@ class DBWriter:
                 return True
             except Exception as exc:
                 logging.error("[DBWriter] Campaign aggregation failed on %s: %s", target["id"], exc)
+                raise
         return False
+
+    def _campaign_aggregation_available(self, target, conn) -> bool:
+        """Cache whether the deferred campaign aggregate relation is present.
+
+        The active runtime may intentionally predate campaign integration. A
+        missing relation is therefore a capability boundary, not an
+        aggregation failure. Other catalog/database errors are propagated.
+        """
+        cached = target.get("campaign_aggregation_available")
+        if cached is not None:
+            return bool(cached)
+        with conn.cursor() as cur:
+            cur.execute("SELECT to_regclass('public.call_timeseries_campaign') IS NOT NULL")
+            available = bool(cur.fetchone()[0])
+        target["campaign_aggregation_available"] = available
+        if not available and not target.get("campaign_deferred_warning_emitted"):
+            logging.warning(
+                "[DBWriter] Campaign integration DEFERRED for %s: "
+                "public.call_timeseries_campaign is absent; skipping campaign aggregation.",
+                target["id"],
+            )
+            target["campaign_deferred_warning_emitted"] = True
+        return available
 
     def reconcile_campaign_aggregation(self, start_time, end_time):
         """Return campaign aggregate rows that differ from raw CDR counts."""
@@ -989,6 +1032,7 @@ class DBWriter:
                 ok = True
             except Exception as exc:
                 logging.error("[DBWriter] Affected-bucket aggregation failed on %s: %s", target["id"], exc)
+                raise
         return ok
 
 if __name__ == "__main__":

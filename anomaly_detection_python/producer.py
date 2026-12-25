@@ -38,6 +38,10 @@ except ImportError:
 
 from daily_reporter import process_single_date, export_and_send_daily_report, HOURLY_PROFILE
 try:
+    from mock_cdr_scenarios import MockCDRGenerator, profile_names
+except ImportError:
+    from anomaly_detection_python.mock_cdr_scenarios import MockCDRGenerator, profile_names
+try:
     from result_mapping import TECHNICAL_FAILURE_RESULTS
 except ImportError:
     from anomaly_detection_python.result_mapping import TECHNICAL_FAILURE_RESULTS
@@ -52,6 +56,15 @@ stream_engine = StreamEngine()
 db_writer = DBWriter()
 RESULT_TYPES = ["ANSWERED", "NO_ANSWER", "BUSY", "CALLBACK_REQUESTED", "VOICEMAIL"]
 CARRIERS = ["VIETTEL", "VNPT", "MOBIFONE"]
+
+
+def generate_mock_day(*, day: datetime, seed: int = 20261217, profile: str = "legacy_compatible"):
+    """Generate a deterministic synthetic day for fixtures/replay.
+
+    This is the producer's supported data-diversity entry point. It does not
+    publish or persist records; callers can choose the existing Redis/DB path.
+    """
+    return MockCDRGenerator(seed=seed, profile=profile).generate_day(day)
 
 def get_next_business_day(cur_date):
     """Tính ngày làm việc tiếp theo (Bỏ qua Thứ Bảy và Chủ Nhật)."""
@@ -118,10 +131,17 @@ def run_continuous_producer(bucket_delay_seconds: float = 3.5):
     Mỗi lần ghi vào buffer chỉ ghi đúng 1 hoặc 2 cuộc gọi đều đặn.
     Hết 17:30 tự động gửi báo cáo Telegram và nhảy sang ngày tiếp theo.
     """
+    seed = int(os.getenv("MOCK_CDR_SEED", "20261217"))
+    random.seed(seed)
+    np.random.seed(seed % (2**32 - 1))
+    profile = os.getenv("MOCK_CDR_PROFILE", "legacy_compatible")
+    if profile not in profile_names():
+        raise ValueError(f"Unknown MOCK_CDR_PROFILE={profile}; choose from {profile_names()}")
     print("=" * 80)
     print("🚀 SCC OUTBOUND: PRODUCER CHUỖI THỜI GIAN ĐA NGÀY LIÊN TỤC KHỞI ĐỘNG")
     print(f"⏱ Tốc độ: 1 khung 15 phút / ~{bucket_delay_seconds}s (38 khung: 08:00 -> 17:30)")
     print(f"📁 Tệp buffer: {STREAM_FILE}")
+    print(f"🎲 Mock profile: {profile} | deterministic seed: {seed}")
     print("🌊 Chế độ ghi buffer: Đều đặn 1 - 2 cuộc gọi / lần cập nhật")
     print("=" * 80)
 
@@ -238,9 +258,23 @@ def run_continuous_producer(bucket_delay_seconds: float = 3.5):
                 err_ratio = float(np.clip(np.random.normal(0.02, 0.005), 0.01, 0.035))
                 tag = "🟢 [BÌNH THƯỜNG]"
 
-            # Sinh các cuộc gọi thuộc khung 15 phút này (thời gian phân bố đều)
+            # Sinh các cuộc gọi thuộc khung 15 phút này (thời gian phân bố đều).
+            # The legacy branch remains byte-compatible; profiles beyond it
+            # use the deterministic diversity generator for fixture/staging
+            # runs without changing SQL metrics or thresholds.
             bucket_calls = []
-            if n_calls > 0:
+            if profile != "legacy_compatible":
+                generator = getattr(run_continuous_producer, "_diversity_generator", None)
+                if generator is None or getattr(generator, "seed", None) != seed:
+                    generator = MockCDRGenerator(seed=seed, profile=profile)
+                    run_continuous_producer._diversity_generator = generator
+                scenario = "TRAFFIC_SPIKE" if is_spike else "TRAFFIC_DROP" if is_collapse else "CARRIER_DEGRADATION" if is_outage else "NORMAL"
+                bucket_calls, _ = generator.bucket_records(
+                    b_start.to_pydatetime(), call_id_start=call_id, volume=n_calls, scenario=scenario,
+                    outage_carrier=anomaly_plan.get("outage_carrier"),
+                )
+                call_id += len(bucket_calls)
+            elif n_calls > 0:
                 offsets = sorted([random.randint(5, 885) for _ in range(n_calls)])
                 for off in offsets:
                     c_start = b_start + timedelta(seconds=off)

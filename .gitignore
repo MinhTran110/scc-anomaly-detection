@@ -9,12 +9,27 @@ build/
 dist/
 *.egg-info/
 .venv/
+.venv*/
+.pytest_cache/
+
+# Frontend / Node
+frontend/node_modules/
+frontend/dist/
+frontend/*.tsbuildinfo
+
+# Runtime Evidence Dumps, SQLite Ledgers & Logs
+*.sqlite3
+*.jsonl
+p1_6_evidence/
+p1_7_evidence/
+p1_8_evidence/*/
 
 # Environment Variables & Secrets
 .env
 .env.local
 *.pem
 *.key
+*dashboard_env.json
 
 # Temporary & Lock files
 .~lock.*

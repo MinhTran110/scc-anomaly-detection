@@ -16,6 +16,7 @@ COPY anomaly_detection_python/result_mapping.py /app/anomaly_detection_python/re
 COPY anomaly_detection_python/canonical_metrics.py /app/anomaly_detection_python/canonical_metrics.py
 COPY anomaly_detection_python/p1_5_streaming_contract.py /app/anomaly_detection_python/p1_5_streaming_contract.py
 COPY streaming /app/streaming
+COPY api /app/api
 COPY scripts /app/scripts
 
 CMD ["python", "-m", "bytewax.run", "streaming.smoke_flow:flow"]

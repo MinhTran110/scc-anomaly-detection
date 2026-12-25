@@ -1,5 +1,18 @@
 # WS4.3 – HST Offline Experiment Foundation
 
+## Scope status after 2026-12-17 audit
+
+**KEEP / FINISH as offline research.** Continue HST only over the frozen,
+reproducible dataset and add synthetic ground-truth evaluation. Preserve the
+limitation that synthetic labels do not establish production accuracy.
+
+**DEFER.** Online HST scoring, Bytewax ML integration, production alerts,
+ADWIN activation and Learning Controller work are not in the next phase.
+
+**DROP from this repository's roadmap.** Any enterprise model governance,
+ownership framework or formal SLA/observability program is not required for
+this objective.
+
 ## Explicit boundaries
 
 HST is implemented only as an offline research runner over frozen WS4.2

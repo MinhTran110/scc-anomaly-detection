@@ -1,5 +1,20 @@
 # P1.4 Implementation Plan
 
+## Scope status after 2026-12-17 audit
+
+**KEEP / FINISH.** Preserve canonical System behavior and finish the minimum
+carrier/root-cause shadow metrics needed for Data Engineering and adaptive
+detection evaluation. Improve dynamic thresholds for irregular campaign
+schedules without changing the protected baseline until evaluation passes.
+
+**SIMPLIFY.** Keep entity detection read-only and evidence-oriented. Do not
+build production incident management, ownership frameworks, alert routing or
+formal operational readiness programs.
+
+**DEFER.** ADWIN and model adaptation remain research/evaluation work after
+synthetic ground-truth evaluation. HST remains offline research. Production
+entity alerting is not part of this roadmap.
+
 ## Phase 0 — Freeze and document System baseline
 
 1. Add contract tests around current System reporter and inference rules.

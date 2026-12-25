@@ -1,0 +1,582 @@
+{
+  "version": "ad2.temporal_baseline.v1",
+  "event_time_field": "start_time",
+  "bucket_minutes": 15,
+  "min_samples": 1,
+  "excluded_statuses": [
+    "CONFIRMED"
+  ],
+  "observations": [
+    {
+      "bucket_time": "2027-01-05T08:00:00",
+      "hour": 8,
+      "day_of_week": 1,
+      "calls_total": 263,
+      "technical_failures": 4,
+      "failure_rate": 0.015209125475285171
+    },
+    {
+      "bucket_time": "2027-01-05T08:15:00",
+      "hour": 8,
+      "day_of_week": 1,
+      "calls_total": 259,
+      "technical_failures": 6,
+      "failure_rate": 0.023166023166023165
+    },
+    {
+      "bucket_time": "2027-01-05T08:30:00",
+      "hour": 8,
+      "day_of_week": 1,
+      "calls_total": 197,
+      "technical_failures": 4,
+      "failure_rate": 0.02030456852791878
+    },
+    {
+      "bucket_time": "2027-01-05T08:45:00",
+      "hour": 8,
+      "day_of_week": 1,
+      "calls_total": 268,
+      "technical_failures": 4,
+      "failure_rate": 0.014925373134328358
+    },
+    {
+      "bucket_time": "2027-01-05T09:00:00",
+      "hour": 9,
+      "day_of_week": 1,
+      "calls_total": 250,
+      "technical_failures": 5,
+      "failure_rate": 0.02
+    },
+    {
+      "bucket_time": "2027-01-05T09:15:00",
+      "hour": 9,
+      "day_of_week": 1,
+      "calls_total": 155,
+      "technical_failures": 5,
+      "failure_rate": 0.03225806451612903
+    },
+    {
+      "bucket_time": "2027-01-05T09:30:00",
+      "hour": 9,
+      "day_of_week": 1,
+      "calls_total": 202,
+      "technical_failures": 6,
+      "failure_rate": 0.0297029702970297
+    },
+    {
+      "bucket_time": "2027-01-05T09:45:00",
+      "hour": 9,
+      "day_of_week": 1,
+      "calls_total": 151,
+      "technical_failures": 2,
+      "failure_rate": 0.013245033112582781
+    },
+    {
+      "bucket_time": "2027-01-05T10:00:00",
+      "hour": 10,
+      "day_of_week": 1,
+      "calls_total": 880,
+      "technical_failures": 25,
+      "failure_rate": 0.028409090909090908
+    },
+    {
+      "bucket_time": "2027-01-05T10:15:00",
+      "hour": 10,
+      "day_of_week": 1,
+      "calls_total": 173,
+      "technical_failures": 4,
+      "failure_rate": 0.023121387283236993
+    },
+    {
+      "bucket_time": "2027-01-05T10:30:00",
+      "hour": 10,
+      "day_of_week": 1,
+      "calls_total": 185,
+      "technical_failures": 3,
+      "failure_rate": 0.016216216216216217
+    },
+    {
+      "bucket_time": "2027-01-05T10:45:00",
+      "hour": 10,
+      "day_of_week": 1,
+      "calls_total": 275,
+      "technical_failures": 6,
+      "failure_rate": 0.02181818181818182
+    },
+    {
+      "bucket_time": "2027-01-05T11:00:00",
+      "hour": 11,
+      "day_of_week": 1,
+      "calls_total": 213,
+      "technical_failures": 4,
+      "failure_rate": 0.018779342723004695
+    },
+    {
+      "bucket_time": "2027-01-05T11:15:00",
+      "hour": 11,
+      "day_of_week": 1,
+      "calls_total": 305,
+      "technical_failures": 10,
+      "failure_rate": 0.03278688524590164
+    },
+    {
+      "bucket_time": "2027-01-05T11:45:00",
+      "hour": 11,
+      "day_of_week": 1,
+      "calls_total": 225,
+      "technical_failures": 6,
+      "failure_rate": 0.02666666666666667
+    },
+    {
+      "bucket_time": "2027-01-05T12:00:00",
+      "hour": 12,
+      "day_of_week": 1,
+      "calls_total": 212,
+      "technical_failures": 1,
+      "failure_rate": 0.0047169811320754715
+    },
+    {
+      "bucket_time": "2027-01-05T12:15:00",
+      "hour": 12,
+      "day_of_week": 1,
+      "calls_total": 214,
+      "technical_failures": 6,
+      "failure_rate": 0.028037383177570093
+    },
+    {
+      "bucket_time": "2027-01-05T12:30:00",
+      "hour": 12,
+      "day_of_week": 1,
+      "calls_total": 246,
+      "technical_failures": 7,
+      "failure_rate": 0.028455284552845527
+    },
+    {
+      "bucket_time": "2027-01-05T12:45:00",
+      "hour": 12,
+      "day_of_week": 1,
+      "calls_total": 185,
+      "technical_failures": 4,
+      "failure_rate": 0.021621621621621623
+    },
+    {
+      "bucket_time": "2027-01-05T13:00:00",
+      "hour": 13,
+      "day_of_week": 1,
+      "calls_total": 194,
+      "technical_failures": 3,
+      "failure_rate": 0.015463917525773196
+    },
+    {
+      "bucket_time": "2027-01-05T13:15:00",
+      "hour": 13,
+      "day_of_week": 1,
+      "calls_total": 329,
+      "technical_failures": 9,
+      "failure_rate": 0.02735562310030395
+    },
+    {
+      "bucket_time": "2027-01-05T13:30:00",
+      "hour": 13,
+      "day_of_week": 1,
+      "calls_total": 174,
+      "technical_failures": 4,
+      "failure_rate": 0.022988505747126436
+    },
+    {
+      "bucket_time": "2027-01-05T13:45:00",
+      "hour": 13,
+      "day_of_week": 1,
+      "calls_total": 302,
+      "technical_failures": 5,
+      "failure_rate": 0.016556291390728478
+    },
+    {
+      "bucket_time": "2027-01-05T14:00:00",
+      "hour": 14,
+      "day_of_week": 1,
+      "calls_total": 209,
+      "technical_failures": 142,
+      "failure_rate": 0.6794258373205742
+    },
+    {
+      "bucket_time": "2027-01-05T14:15:00",
+      "hour": 14,
+      "day_of_week": 1,
+      "calls_total": 179,
+      "technical_failures": 4,
+      "failure_rate": 0.0223463687150838
+    },
+    {
+      "bucket_time": "2027-01-05T14:30:00",
+      "hour": 14,
+      "day_of_week": 1,
+      "calls_total": 250,
+      "technical_failures": 5,
+      "failure_rate": 0.02
+    },
+    {
+      "bucket_time": "2027-01-05T14:45:00",
+      "hour": 14,
+      "day_of_week": 1,
+      "calls_total": 200,
+      "technical_failures": 5,
+      "failure_rate": 0.025
+    },
+    {
+      "bucket_time": "2027-01-05T15:00:00",
+      "hour": 15,
+      "day_of_week": 1,
+      "calls_total": 306,
+      "technical_failures": 9,
+      "failure_rate": 0.029411764705882353
+    },
+    {
+      "bucket_time": "2027-01-05T15:15:00",
+      "hour": 15,
+      "day_of_week": 1,
+      "calls_total": 880,
+      "technical_failures": 16,
+      "failure_rate": 0.01818181818181818
+    },
+    {
+      "bucket_time": "2027-01-05T15:30:00",
+      "hour": 15,
+      "day_of_week": 1,
+      "calls_total": 258,
+      "technical_failures": 2,
+      "failure_rate": 0.007751937984496124
+    },
+    {
+      "bucket_time": "2027-01-05T15:45:00",
+      "hour": 15,
+      "day_of_week": 1,
+      "calls_total": 189,
+      "technical_failures": 3,
+      "failure_rate": 0.015873015873015872
+    },
+    {
+      "bucket_time": "2027-01-05T16:00:00",
+      "hour": 16,
+      "day_of_week": 1,
+      "calls_total": 202,
+      "technical_failures": 4,
+      "failure_rate": 0.019801980198019802
+    },
+    {
+      "bucket_time": "2027-01-05T16:15:00",
+      "hour": 16,
+      "day_of_week": 1,
+      "calls_total": 195,
+      "technical_failures": 1,
+      "failure_rate": 0.005128205128205128
+    },
+    {
+      "bucket_time": "2027-01-05T16:30:00",
+      "hour": 16,
+      "day_of_week": 1,
+      "calls_total": 252,
+      "technical_failures": 4,
+      "failure_rate": 0.015873015873015872
+    },
+    {
+      "bucket_time": "2027-01-05T16:45:00",
+      "hour": 16,
+      "day_of_week": 1,
+      "calls_total": 91,
+      "technical_failures": 0,
+      "failure_rate": 0.0
+    },
+    {
+      "bucket_time": "2027-01-05T17:00:00",
+      "hour": 17,
+      "day_of_week": 1,
+      "calls_total": 194,
+      "technical_failures": 4,
+      "failure_rate": 0.020618556701030927
+    },
+    {
+      "bucket_time": "2027-01-05T17:15:00",
+      "hour": 17,
+      "day_of_week": 1,
+      "calls_total": 359,
+      "technical_failures": 5,
+      "failure_rate": 0.013927576601671309
+    }
+  ],
+  "hour_of_day": {
+    "8": {
+      "volume": {
+        "sample_count": 4,
+        "status": "SUFFICIENT",
+        "mean": 246.75,
+        "stddev": 28.899610724021873,
+        "min": 197.0,
+        "max": 268.0,
+        "p05": 197.0,
+        "p50": 259.0,
+        "p95": 263.0
+      },
+      "failure_rate": {
+        "sample_count": 4,
+        "status": "SUFFICIENT",
+        "mean": 0.018401272575888868,
+        "stddev": 0.0034855797117169704,
+        "min": 0.014925373134328358,
+        "max": 0.023166023166023165,
+        "p05": 0.014925373134328358,
+        "p50": 0.015209125475285171,
+        "p95": 0.02030456852791878
+      }
+    },
+    "9": {
+      "volume": {
+        "sample_count": 4,
+        "status": "SUFFICIENT",
+        "mean": 189.5,
+        "stddev": 40.277164746292655,
+        "min": 151.0,
+        "max": 250.0,
+        "p05": 151.0,
+        "p50": 155.0,
+        "p95": 202.0
+      },
+      "failure_rate": {
+        "sample_count": 4,
+        "status": "SUFFICIENT",
+        "mean": 0.02380151698143538,
+        "stddev": 0.007619567416792097,
+        "min": 0.013245033112582781,
+        "max": 0.03225806451612903,
+        "p05": 0.013245033112582781,
+        "p50": 0.02,
+        "p95": 0.0297029702970297
+      }
+    },
+    "10": {
+      "volume": {
+        "sample_count": 4,
+        "status": "SUFFICIENT",
+        "mean": 378.25,
+        "stddev": 292.35541298221244,
+        "min": 173.0,
+        "max": 880.0,
+        "p05": 173.0,
+        "p50": 185.0,
+        "p95": 275.0
+      },
+      "failure_rate": {
+        "sample_count": 4,
+        "status": "SUFFICIENT",
+        "mean": 0.022391219056681483,
+        "stddev": 0.004336097295597571,
+        "min": 0.016216216216216217,
+        "max": 0.028409090909090908,
+        "p05": 0.016216216216216217,
+        "p50": 0.02181818181818182,
+        "p95": 0.023121387283236993
+      }
+    },
+    "11": {
+      "volume": {
+        "sample_count": 3,
+        "status": "SUFFICIENT",
+        "mean": 247.66666666666666,
+        "stddev": 40.83571421630281,
+        "min": 213.0,
+        "max": 305.0,
+        "p05": 213.0,
+        "p50": 225.0,
+        "p95": 225.0
+      },
+      "failure_rate": {
+        "sample_count": 3,
+        "status": "SUFFICIENT",
+        "mean": 0.026077631545191,
+        "stddev": 0.005733703495614937,
+        "min": 0.018779342723004695,
+        "max": 0.03278688524590164,
+        "p05": 0.018779342723004695,
+        "p50": 0.02666666666666667,
+        "p95": 0.02666666666666667
+      }
+    },
+    "12": {
+      "volume": {
+        "sample_count": 4,
+        "status": "SUFFICIENT",
+        "mean": 214.25,
+        "stddev": 21.614520582238228,
+        "min": 185.0,
+        "max": 246.0,
+        "p05": 185.0,
+        "p50": 212.0,
+        "p95": 214.0
+      },
+      "failure_rate": {
+        "sample_count": 4,
+        "status": "SUFFICIENT",
+        "mean": 0.02070781762102818,
+        "stddev": 0.009621430045413867,
+        "min": 0.0047169811320754715,
+        "max": 0.028455284552845527,
+        "p05": 0.0047169811320754715,
+        "p50": 0.021621621621621623,
+        "p95": 0.028037383177570093
+      }
+    },
+    "13": {
+      "volume": {
+        "sample_count": 4,
+        "status": "SUFFICIENT",
+        "mean": 249.75,
+        "stddev": 66.81457550564846,
+        "min": 174.0,
+        "max": 329.0,
+        "p05": 174.0,
+        "p50": 194.0,
+        "p95": 302.0
+      },
+      "failure_rate": {
+        "sample_count": 4,
+        "status": "SUFFICIENT",
+        "mean": 0.020591084440983017,
+        "stddev": 0.004849587810510353,
+        "min": 0.015463917525773196,
+        "max": 0.02735562310030395,
+        "p05": 0.015463917525773196,
+        "p50": 0.016556291390728478,
+        "p95": 0.022988505747126436
+      }
+    },
+    "14": {
+      "volume": {
+        "sample_count": 4,
+        "status": "SUFFICIENT",
+        "mean": 209.5,
+        "stddev": 25.79244075305786,
+        "min": 179.0,
+        "max": 250.0,
+        "p05": 179.0,
+        "p50": 200.0,
+        "p95": 209.0
+      },
+      "failure_rate": {
+        "sample_count": 4,
+        "status": "SUFFICIENT",
+        "mean": 0.1866930515089145,
+        "stddev": 0.2844849058766884,
+        "min": 0.02,
+        "max": 0.6794258373205742,
+        "p05": 0.02,
+        "p50": 0.0223463687150838,
+        "p95": 0.025
+      }
+    },
+    "15": {
+      "volume": {
+        "sample_count": 4,
+        "status": "SUFFICIENT",
+        "mean": 408.25,
+        "stddev": 275.5216643024646,
+        "min": 189.0,
+        "max": 880.0,
+        "p05": 189.0,
+        "p50": 258.0,
+        "p95": 306.0
+      },
+      "failure_rate": {
+        "sample_count": 4,
+        "status": "SUFFICIENT",
+        "mean": 0.017804634186303132,
+        "stddev": 0.0077404069159681755,
+        "min": 0.007751937984496124,
+        "max": 0.029411764705882353,
+        "p05": 0.007751937984496124,
+        "p50": 0.015873015873015872,
+        "p95": 0.01818181818181818
+      }
+    },
+    "16": {
+      "volume": {
+        "sample_count": 4,
+        "status": "SUFFICIENT",
+        "mean": 185.0,
+        "stddev": 58.553394436189606,
+        "min": 91.0,
+        "max": 252.0,
+        "p05": 91.0,
+        "p50": 195.0,
+        "p95": 202.0
+      },
+      "failure_rate": {
+        "sample_count": 4,
+        "status": "SUFFICIENT",
+        "mean": 0.0102008002998102,
+        "stddev": 0.00797095090748745,
+        "min": 0.0,
+        "max": 0.019801980198019802,
+        "p05": 0.0,
+        "p50": 0.005128205128205128,
+        "p95": 0.015873015873015872
+      }
+    },
+    "17": {
+      "volume": {
+        "sample_count": 2,
+        "status": "SUFFICIENT",
+        "mean": 276.5,
+        "stddev": 82.5,
+        "min": 194.0,
+        "max": 359.0,
+        "p05": 194.0,
+        "p50": 194.0,
+        "p95": 194.0
+      },
+      "failure_rate": {
+        "sample_count": 2,
+        "status": "SUFFICIENT",
+        "mean": 0.01727306665135112,
+        "stddev": 0.0033454900496798093,
+        "min": 0.013927576601671309,
+        "max": 0.020618556701030927,
+        "p05": 0.013927576601671309,
+        "p50": 0.013927576601671309,
+        "p95": 0.013927576601671309
+      }
+    }
+  },
+  "day_of_week": {
+    "1": {
+      "volume": {
+        "sample_count": 37,
+        "status": "SUFFICIENT",
+        "mean": 260.02702702702703,
+        "stddev": 157.4289177197273,
+        "min": 91.0,
+        "max": 880.0,
+        "p05": 151.0,
+        "p50": 213.0,
+        "p95": 359.0
+      },
+      "failure_rate": {
+        "sample_count": 37,
+        "status": "SUFFICIENT",
+        "mean": 0.03770661120601228,
+        "stddev": 0.10721676967224937,
+        "min": 0.0,
+        "max": 0.6794258373205742,
+        "p05": 0.0047169811320754715,
+        "p50": 0.02030456852791878,
+        "p95": 0.03225806451612903
+      }
+    }
+  },
+  "status": "PASS",
+  "mode": "OFFLINE_SHADOW_ONLY",
+  "limitations": [
+    "No production detector consumes this artifact.",
+    "No threshold values are changed by AD-2.",
+    "start_time is event time; wall clock is not used for bucket classification."
+  ]
+}

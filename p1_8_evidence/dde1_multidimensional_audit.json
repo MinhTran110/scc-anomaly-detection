@@ -1,0 +1,120 @@
+{
+  "phase": "DDE-1",
+  "generated_at": "2026-12-17T02:46:10.647514Z",
+  "seed": 20261217,
+  "event_time": "start_time",
+  "window_semantics": "half-open event-time buckets; fixture audit uses 15-minute grouping",
+  "profiles": [
+    {
+      "profile": "diverse_irregular",
+      "metadata": {
+        "execution_mode": "ACCELERATED_SIMULATION",
+        "clock_reference": "UTC",
+        "latency_interpretation": "NOT_VALID_FOR_INGESTION_SLO",
+        "simulation_seed": 20261217,
+        "simulation_profile": "diverse_irregular",
+        "day": "2027-01-05",
+        "record_count": 9621
+      },
+      "records": 9621,
+      "carriers": {
+        "VIETTEL": 4840,
+        "VNPT": 2869,
+        "MOBIFONE": 1912
+      },
+      "campaigns": {
+        "1": 4648,
+        "3": 1575,
+        "2": 3398
+      },
+      "error_codes": {
+        "429_TOO_MANY_REQUESTS": 49,
+        "504_GATEWAY_TIMEOUT": 29,
+        "503_CONGESTION": 183,
+        "408_REQUEST_TIMEOUT": 44,
+        "500_SERVER_ERROR": 32
+      },
+      "labels": {
+        "NORMAL": 7565,
+        "TECHNICAL_FAILURE": 195,
+        "TRAFFIC_SPIKE": 1719,
+        "CARRIER_DEGRADATION": 142
+      },
+      "duration": {
+        "min": 1,
+        "max": 327,
+        "distinct": 272
+      },
+      "golden_hour_records_09_11": 2271,
+      "delivery_kinds": {
+        "ON_TIME": 9621
+      },
+      "reconciliation": {
+        "raw_records": 9621,
+        "bucketed_records": 9621,
+        "technical_failures_raw": 337,
+        "technical_failures_bucketed": 337,
+        "status": "PASS"
+      }
+    },
+    {
+      "profile": "replay_edge_cases",
+      "metadata": {
+        "execution_mode": "ACCELERATED_SIMULATION",
+        "clock_reference": "UTC",
+        "latency_interpretation": "NOT_VALID_FOR_INGESTION_SLO",
+        "simulation_seed": 20261217,
+        "simulation_profile": "replay_edge_cases",
+        "day": "2027-01-05",
+        "record_count": 3121
+      },
+      "records": 3121,
+      "carriers": {
+        "VIETTEL": 1409,
+        "VNPT": 1047,
+        "MOBIFONE": 665
+      },
+      "campaigns": {
+        "1": 2671,
+        "2": 450
+      },
+      "error_codes": {
+        "500_SERVER_ERROR": 10,
+        "503_CONGESTION": 69,
+        "504_GATEWAY_TIMEOUT": 11,
+        "408_REQUEST_TIMEOUT": 11,
+        "429_TOO_MANY_REQUESTS": 14
+      },
+      "labels": {
+        "NORMAL": 2691,
+        "TECHNICAL_FAILURE": 56,
+        "TRAFFIC_SPIKE": 315,
+        "CARRIER_DEGRADATION": 59
+      },
+      "duration": {
+        "min": 1,
+        "max": 183,
+        "distinct": 158
+      },
+      "golden_hour_records_09_11": 889,
+      "delivery_kinds": {
+        "ON_TIME": 2773,
+        "MISSING": 89,
+        "DUPLICATE": 101,
+        "LATE": 270
+      },
+      "reconciliation": {
+        "raw_records": 3121,
+        "bucketed_records": 3121,
+        "technical_failures_raw": 115,
+        "technical_failures_bucketed": 115,
+        "status": "PASS"
+      }
+    }
+  ],
+  "status": "PASS",
+  "limitations": [
+    "Fixture reconciliation is not a production accuracy claim.",
+    "Live producer/runtime and production alerting require a separate read-only runtime audit."
+  ]
+}

@@ -21,6 +21,11 @@ RUN pip install --no-cache-dir -r requirements.txt
 # Copy toàn bộ mã nguồn vào container
 COPY . /app/
 
+# Shared read-only dashboard query contract for staged/API consumers. The
+# active Streamlit runtime is not changed by this image until explicitly
+# promoted.
+COPY shared_dashboard_queries.py /app/shared_dashboard_queries.py
+
 # Expose cổng Streamlit Dashboard
 EXPOSE 8501
 

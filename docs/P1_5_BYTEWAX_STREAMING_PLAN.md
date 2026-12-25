@@ -1,5 +1,47 @@
 # P1.5 — Bytewax Streaming Processing: Architecture and Implementation Plan
 
+## Scope reset — 2026-12-17
+
+This plan is retained only for the parts that directly support the approved
+objectives: diverse/reproducible CDR data engineering, 1m/5m/15m event-time
+aggregation, watermarks/late events, and later adaptive detection evaluation.
+
+Classification of the current P1/WS4 work:
+
+```text
+KEEP:       canonical CDR/result mappings, raw-to-SQL reconciliation,
+            1m/5m/15m event-time semantics, bounded shadow replay tests
+FINISH:     producer data diversity/reproducibility, live time semantics,
+            fixed-range watermark/late-event evidence, minimal shadow ledger
+SIMPLIFY:   Bytewax storage/API to one isolated output contract and minimum
+            replay/recovery ledger; SQL remains the temporary validation baseline
+DEFER:      official-source conversion, React promotion, Incident Copilot/RAG,
+            ADWIN adaptation, any online learning activation
+DROP:       enterprise observability/SLA/retention/governance work and any
+            duplicate aggregation layer or chatbot implementation in this repo
+```
+
+The former activation/promotion language in this document is superseded by
+the rule that Bytewax remains shadow-only until the two approved objectives
+are stable. This is not authorization to change SQL, Producer, Redis, schema,
+or runtime configuration in a planning audit.
+
+## Canonical roadmap after scope reset
+
+```text
+1. Data diversity and reproducible fixtures
+2. Shared CDR/result/campaign contracts and raw-source reconciliation
+3. 1m/5m/15m event-time windows, watermark and late-event correction
+4. Call-duration and Golden Hour analytics
+5. Dynamic thresholds for irregular campaign schedules
+6. Synthetic ground-truth evaluation
+7. HST offline continuation and ADWIN research evaluation
+8. Read-only Incident Copilot/RAG design, only after 1–7 are stable
+```
+
+SQL remains a temporary validation baseline during this roadmap. It must not
+be expanded into a permanent duplicate analytics pipeline.
+
 ## 1. Scope and decision
 
 This document is an audit and implementation plan only. It does not add a

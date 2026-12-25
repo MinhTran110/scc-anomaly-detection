@@ -1,0 +1,114 @@
+{
+  "status": "PASS",
+  "mode": "OFFLINE_COMPARATIVE_AUDIT",
+  "compatibility": {
+    "status": "READY",
+    "serving_features": 11,
+    "model_features": 11,
+    "scaler_features": 11,
+    "training_features": 11,
+    "checks": {
+      "model_matches_serving": true,
+      "scaler_matches_serving": true,
+      "training_matches_serving": true
+    }
+  },
+  "isolation_forest_artifact": {
+    "model_path": "anomaly_detection_python/models/isolation_forest.joblib",
+    "model_sha256": "4d11f6c1c27d32e21f629f263014af36a0299bb28392c5e3df0e74403807936a",
+    "model_type": "sklearn.ensemble._iforest.IsolationForest",
+    "n_features_in": 11,
+    "n_estimators": 150,
+    "contamination": 0.035,
+    "random_state": 42,
+    "max_samples": "auto",
+    "output_semantics": {
+      "predict": "-1=ANOMALY, 1=NORMAL",
+      "decision_function": "lower score is more anomalous"
+    },
+    "scaler": {
+      "path": "anomaly_detection_python/models/scaler.joblib",
+      "sha256": "b80d7bcc02337c1f76f84cef1f6585fc21e1421881db6fd71b4962027a323407",
+      "type": "sklearn.preprocessing._data.RobustScaler",
+      "n_features_in": 11,
+      "used_by_isolation_forest": false
+    }
+  },
+  "comparison": {
+    "rows": 2,
+    "label_counts": {
+      "NORMAL": 1,
+      "ANOMALY": 1
+    },
+    "paths": {
+      "p1_4": {
+        "status": "AVAILABLE",
+        "coverage": 2,
+        "tp": 1,
+        "fp": 0,
+        "fn": 0,
+        "tn": 1,
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1": 1.0,
+        "false_positive_rate": 0.0
+      },
+      "ad2": {
+        "status": "AVAILABLE",
+        "coverage": 2,
+        "tp": 1,
+        "fp": 0,
+        "fn": 0,
+        "tn": 1,
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1": 1.0,
+        "false_positive_rate": 0.0
+      },
+      "ml_if_only": {
+        "status": "AVAILABLE",
+        "coverage": 2,
+        "tp": 1,
+        "fp": 0,
+        "fn": 0,
+        "tn": 1,
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1": 1.0,
+        "false_positive_rate": 0.0
+      },
+      "ml_engine_full": {
+        "status": "AVAILABLE",
+        "coverage": 2,
+        "tp": 1,
+        "fp": 0,
+        "fn": 0,
+        "tn": 1,
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1": 1.0,
+        "false_positive_rate": 0.0
+      },
+      "hst": {
+        "status": "AVAILABLE",
+        "coverage": 2,
+        "tp": 1,
+        "fp": 0,
+        "fn": 0,
+        "tn": 1,
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1": 1.0,
+        "false_positive_rate": 0.0
+      }
+    }
+  },
+  "decision": "ML_OUTPUTS_MUST_BE_RECORDED_SEPARATELY",
+  "hst_promotion": "NOT_DECIDED",
+  "adwin": "NOT_IMPLEMENTED_OR_ACTIVATED",
+  "limitations": [
+    "Rows are protocol fixtures, not performance evidence.",
+    "ML is deliberately blocked by the feature-contract mismatch.",
+    "No detector is connected to production paths."
+  ]
+}

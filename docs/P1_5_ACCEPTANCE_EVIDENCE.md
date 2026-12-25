@@ -1,5 +1,14 @@
 # P1.5 acceptance evidence
 
+## Scope reset — 2026-12-17
+
+P1.5 is retained as a **shadow event-time/data-engineering foundation**, not
+as an official analytics rollout. Its useful scope is watermarks, late-event
+correction, 1m/5m/15m reconciliation, deterministic replay and the minimum
+ledger needed for recovery. Any prior activation or non-alerting analytics
+promotion language is superseded by the current roadmap: SQL is the temporary
+validation baseline and Bytewax remains shadow-only.
+
 ## Final decision — 2026-12-14
 
 **Status: DEFERRED / NO-GO for activation of non-alerting analytics.**

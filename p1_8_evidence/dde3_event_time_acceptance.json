@@ -1,0 +1,35 @@
+{
+  "phase": "DDE-3",
+  "event_time": "start_time",
+  "window_semantics": "UTC half-open event-time windows",
+  "accepted_statuses": [
+    "ACCEPTED",
+    "ACCEPTED",
+    "ACCEPTED",
+    "ACCEPTED"
+  ],
+  "duplicate_status": "DUPLICATE",
+  "conflict_status": "CONFLICT",
+  "too_late_status": "TOO_LATE",
+  "watermark": "2027-01-06T10:31:00+00:00",
+  "allowed_lateness_seconds": 300.0,
+  "observation_counts_by_window": {
+    "1": 10,
+    "5": 9,
+    "15": 9
+  },
+  "scopes": [
+    "CARRIER",
+    "CARRIER_ERROR",
+    "ERROR_CODE",
+    "SYSTEM"
+  ],
+  "finalized_observations": 22,
+  "reconciliation_mismatches": 0,
+  "status": "PASS",
+  "limitations": [
+    "This deterministic fixture validates event-time semantics, not production latency or detection accuracy.",
+    "Campaign runtime is intentionally out of scope for DDE-3.",
+    "SQL remains the temporary validation baseline."
+  ]
+}
