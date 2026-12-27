@@ -1,11 +1,11 @@
 import React, { useEffect, useMemo, useState } from 'react'
-import { Activity, AlertTriangle, ArrowUpRight, CheckCircle2, Clock, Radio, ShieldAlert } from 'lucide-react'
-import { apiFetch, buildFilterParams, formatShortTime, formatTimestamp } from '../api'
+import { AlertTriangle, ArrowUpRight, CheckCircle2, Clock, Radio, ShieldAlert } from 'lucide-react'
+import { apiFetch, buildFilterParams, formatShortTime } from '../api'
 import { EChartBox } from '../components/EChartBox'
 import { useFilters } from '../context/FilterContext'
-import type { AnomalyRow, BucketRow, CarrierRow, HealthData, SummaryData } from '../types'
+import type { AnomalyRow, BucketRow, CarrierRow, SummaryData } from '../types'
 
-export function OverviewPage({ health }: { health: HealthData | null }) {
+export function OverviewPage() {
   const { appliedFilters, refreshTick, setPage, drillToLogs, drillToCarrier, prefs } = useFilters()
   const [summary, setSummary] = useState<SummaryData | null>(null)
   const [buckets, setBuckets] = useState<BucketRow[]>([])
@@ -44,17 +44,17 @@ export function OverviewPage({ health }: { health: HealthData | null }) {
   const volumeOption = useMemo(() => {
     const times = buckets.map((b) => formatShortTime(b.bucket_time, prefs.timezone))
     return {
-      grid: { left: 48, right: 48, top: 28, bottom: 52 },
+      grid: { left: 54, right: 54, top: 48, bottom: 54 },
       tooltip: { trigger: 'axis' as const },
-      legend: { top: 0, textStyle: { fontSize: 11 } },
+      legend: { top: 4, itemGap: 18, textStyle: { fontSize: 11.5 } },
       dataZoom: [
         { type: 'inside' as const },
         { type: 'slider' as const, height: 18, bottom: 6 },
       ],
       xAxis: { type: 'category' as const, data: times },
       yAxis: [
-        { type: 'value' as const, name: 'Calls' },
-        { type: 'value' as const, name: 'Error %', max: (v: { max: number }) => Math.max(10, Math.ceil(v.max * 1.2)) },
+        { type: 'value' as const, name: 'Calls', nameGap: 14 },
+        { type: 'value' as const, name: 'Error %', nameGap: 14, max: (v: { max: number }) => Math.max(10, Math.ceil(v.max * 1.2)) },
       ],
       series: [
         {
@@ -147,17 +147,17 @@ export function OverviewPage({ health }: { health: HealthData | null }) {
       </div>
 
       <div className="grid-12">
-        <section className="widget span-8">
+        <section className="widget span-12">
           <div className="widget-head">
             <div>
               <h2>Call Volume & Technical Failure Rate Trend</h2>
-              <p className="muted">Click any 15-minute bar to drill down directly into raw CDRs in Logs & Traces</p>
+              <p className="muted">Click any 15-minute bar to drill down directly into raw CDRs in Logs & Traces · Blue: Normal · Amber: P2 · Red: P1 · Purple: ML Risk</p>
             </div>
             <span className="pill blue">OFFICIAL SQL AGGREGATION</span>
           </div>
           <EChartBox
             option={volumeOption}
-            height={300}
+            height={340}
             onPointClick={(p) => {
               if (typeof p.dataIndex === 'number' && buckets[p.dataIndex]) {
                 const b = buckets[p.dataIndex]
@@ -166,30 +166,6 @@ export function OverviewPage({ health }: { health: HealthData | null }) {
               }
             }}
           />
-        </section>
-
-        <section className="widget span-4">
-          <div className="widget-head">
-            <div>
-              <h2>System & Pipeline Status</h2>
-              <p className="muted">Live telemetry & reconciliation</p>
-            </div>
-            <button className="btn sm" onClick={() => setPage('system-health')}>Details</button>
-          </div>
-          <div className="kv-list">
-            <div className="kv-row"><span>Backend API</span><b className="c-green">{health?.status ?? '—'}</b></div>
-            <div className="kv-row"><span>Storage Mode</span><code>{health?.storage_backend ?? '—'}</code></div>
-            <div className="kv-row"><span>Raw CDR Records</span><b>{(health?.counts.calls_stream ?? 0).toLocaleString()}</b></div>
-            <div className="kv-row"><span>15m Aggregate Buckets</span><b>{(health?.counts.call_timeseries ?? 0).toLocaleString()}</b></div>
-            <div className="kv-row">
-              <span>Raw ↔ Mart Reconcile</span>
-              <span className={health?.reconciliation.mismatch_count === 0 ? 'pill green' : 'pill red'}>
-                {health?.reconciliation.status ?? '—'} ({health?.reconciliation.mismatch_count ?? 0})
-              </span>
-            </div>
-            <div className="kv-row"><span>ML Engine (Shadow)</span><b>{health?.ml_inference_ready ? 'Ready (<2ms)' : 'Unavailable'}</b></div>
-            <div className="kv-row"><span>Latest Event</span><b>{formatTimestamp(summary?.latest_event_time, prefs.timezone)}</b></div>
-          </div>
         </section>
 
         <section className="widget span-6">

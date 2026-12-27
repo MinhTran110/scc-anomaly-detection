@@ -66,7 +66,7 @@ function Shell() {
           </div>
         )}
         <div className="page-content">
-          {page === 'overview' && <OverviewPage health={health} />}
+          {page === 'overview' && <OverviewPage />}
           {page === 'carriers' && <CarriersPage />}
           {page === 'analytics' && <AnalyticsPage />}
           {page === 'anomalies' && <AnomaliesPage />}
