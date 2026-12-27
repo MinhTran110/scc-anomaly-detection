@@ -20,6 +20,15 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from anomaly_detection_python.pipeline_runtime import PipelineRuntime
+try:
+    from anomaly_detection_python.db_writer import _load_env_file
+    _load_env_file()
+except Exception:
+    pass
+try:
+    from anomaly_detection_python.postgres_runtime import PostgresRuntimeAdapter
+except ImportError:
+    PostgresRuntimeAdapter = None
 
 
 app = FastAPI(
@@ -44,18 +53,29 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-_runtime: PipelineRuntime | None = None
+_runtime: PipelineRuntime | PostgresRuntimeAdapter | None = None
 
 
-def get_runtime() -> PipelineRuntime:
+def get_runtime():
     global _runtime
     if _runtime is None:
-        _runtime = PipelineRuntime()
+        backend = os.getenv("SCC_STORAGE_BACKEND", "auto").lower()
+        if backend == "postgres":
+            if PostgresRuntimeAdapter is None:
+                raise RuntimeError("PostgresRuntimeAdapter unavailable (install psycopg2-binary)")
+            _runtime = PostgresRuntimeAdapter()
+        elif backend == "auto" and PostgresRuntimeAdapter is not None and (os.getenv("DB1_PASSWORD") or os.getenv("DB_PASSWORD")):
+            try:
+                _runtime = PostgresRuntimeAdapter()
+            except Exception:
+                _runtime = PipelineRuntime()
+        else:
+            _runtime = PipelineRuntime()
     return _runtime
 
 
-def set_runtime(runtime: PipelineRuntime) -> None:
-    """Allow tests to inject an isolated temporary SQLite runtime."""
+def set_runtime(runtime) -> None:
+    """Allow tests to inject an isolated runtime."""
     global _runtime
     _runtime = runtime
 

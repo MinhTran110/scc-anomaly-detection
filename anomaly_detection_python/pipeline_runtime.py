@@ -2005,6 +2005,13 @@ class PipelineRuntime:
         redis_up, redis_ms = _tcp_probe(redis_host, redis_port)
         uptime_s = round((datetime.now(timezone.utc) - self._started_at).total_seconds(), 1)
         h = self.health()
+        try:
+            from anomaly_detection_python.postgres_runtime import collect_host_telemetry, probe_redis_telemetry
+            tel = collect_host_telemetry()
+            r_probe = probe_redis_telemetry()
+        except Exception:
+            tel = {"cpu": "NO_TELEMETRY", "memory": "NO_TELEMETRY"}
+            r_probe = {"up": redis_up, "endpoint": f"{redis_host}:{redis_port}", "latency_ms": redis_ms, "detail": "External Redis not running locally"}
 
         services = [
             {
@@ -2013,8 +2020,8 @@ class PipelineRuntime:
                 "endpoint": "127.0.0.1:8001",
                 "latency_ms": 1.0,
                 "throughput": f"{h['counts']['calls_stream']:,} stored CDRs",
-                "cpu": "NO_TELEMETRY",
-                "memory": "NO_TELEMETRY",
+                "cpu": tel["cpu"],
+                "memory": tel["memory"],
                 "last_heartbeat": _fmt_utc(datetime.now(timezone.utc)),
                 "detail": f"Running on {h['os']} (uptime {uptime_s}s) · Store: {h['storage_backend']}",
             },
@@ -2035,8 +2042,8 @@ class PipelineRuntime:
                 "endpoint": "in-process / pipeline_runtime",
                 "latency_ms": None,
                 "throughput": f"{h['counts']['detection_incidents']} incidents · baseline {h['active_baseline_version']}",
-                "cpu": "NO_TELEMETRY",
-                "memory": "NO_TELEMETRY",
+                "cpu": tel["cpu"],
+                "memory": tel["memory"],
                 "last_heartbeat": _fmt_utc(datetime.now(timezone.utc)),
                 "detail": f"ML Engine ready={h['ml_inference_ready']} · ADWIN/HST shadow-only",
             },
@@ -2045,22 +2052,22 @@ class PipelineRuntime:
                 "status": "HEALTHY" if pg_up else "NOT_CONNECTED",
                 "endpoint": f"{pg_host}:{pg_port}",
                 "latency_ms": pg_ms,
-                "throughput": "TCP reachable" if pg_up else "Local SQLite WAL active (Docker offline)",
+                "throughput": "TCP reachable" if pg_up else "Local SQLite WAL active",
                 "cpu": "NO_TELEMETRY",
                 "memory": "NO_TELEMETRY",
                 "last_heartbeat": _fmt_utc(datetime.now(timezone.utc)) if pg_up else None,
-                "detail": "External PostgreSQL reachable" if pg_up else "Docker/PostgreSQL not running locally; using schema-compatible SQLite runtime",
+                "detail": "External PostgreSQL reachable" if pg_up else "PostgreSQL not configured/connected; using schema-compatible SQLite runtime",
             },
             {
                 "name": "Redis Stream (scc_call_stream)",
-                "status": "HEALTHY" if redis_up else "NOT_CONNECTED",
-                "endpoint": f"{redis_host}:{redis_port}",
-                "latency_ms": redis_ms,
-                "throughput": "TCP reachable" if redis_up else "Not connected locally",
+                "status": "HEALTHY" if r_probe["up"] else "NOT_CONNECTED",
+                "endpoint": r_probe["endpoint"],
+                "latency_ms": r_probe["latency_ms"],
+                "throughput": f"{r_probe.get('xlen', 0)} stream entries" if r_probe["up"] else "Not connected locally",
                 "cpu": "NO_TELEMETRY",
                 "memory": "NO_TELEMETRY",
-                "last_heartbeat": _fmt_utc(datetime.now(timezone.utc)) if redis_up else None,
-                "detail": "Redis broker reachable" if redis_up else "External Redis not running locally",
+                "last_heartbeat": _fmt_utc(datetime.now(timezone.utc)) if r_probe["up"] else None,
+                "detail": r_probe["detail"],
             },
             {
                 "name": "SCC Producer",

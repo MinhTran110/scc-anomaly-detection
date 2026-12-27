@@ -1,10 +1,32 @@
 import React, { useEffect, useRef } from 'react'
-import * as echarts from 'echarts'
-import type { EChartsOption } from 'echarts'
+import * as echarts from 'echarts/core'
+import { BarChart, HeatmapChart, LineChart, PieChart } from 'echarts/charts'
+import {
+  DataZoomComponent,
+  GridComponent,
+  LegendComponent,
+  TooltipComponent,
+  VisualMapComponent,
+} from 'echarts/components'
+import { CanvasRenderer } from 'echarts/renderers'
+import type { EChartsCoreOption } from 'echarts/core'
 import { useFilters } from '../context/FilterContext'
 
+echarts.use([
+  BarChart,
+  LineChart,
+  PieChart,
+  HeatmapChart,
+  GridComponent,
+  TooltipComponent,
+  LegendComponent,
+  DataZoomComponent,
+  VisualMapComponent,
+  CanvasRenderer,
+])
+
 interface EChartBoxProps {
-  option: EChartsOption
+  option: EChartsCoreOption
   height?: number
   onPointClick?: (params: { name?: string; seriesName?: string; dataIndex?: number; value?: unknown }) => void
 }
@@ -32,7 +54,8 @@ export function EChartBox({ option, height = 270, onPointClick }: EChartBoxProps
     const chart = chartRef.current
     if (!chart) return
     const isLight = prefs.theme === 'light'
-    const themed: EChartsOption = {
+    const themed: EChartsCoreOption = {
+      animationDuration: 220,
       backgroundColor: 'transparent',
       textStyle: {
         color: isLight ? '#334155' : '#94a3b8',

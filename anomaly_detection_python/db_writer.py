@@ -545,6 +545,8 @@ class DBWriter:
             conn = self._get_target_connection(target)
             if not conn:
                 continue
+            if not self._campaign_aggregation_available(target, conn):
+                return []
             with conn.cursor() as cur:
                 cur.execute(
                     """
