@@ -32,6 +32,14 @@ class DriftSignal:
     status: str = "DRIFT_SIGNAL_ONLY"
 
 
+SIGNAL_DEFAULT_RANGES: dict[str, float] = {
+    "technical_failure_rate": 1.0,
+    "connection_rate": 1.0,
+    "total_calls": 100.0,
+    "avg_duration_seconds": 60.0,
+}
+
+
 class ADWINSignal:
     """Small deterministic adaptive-window detector for one numeric signal.
 
@@ -77,7 +85,16 @@ class ADWINSignal:
             return DriftSignal(self.signal, value, False, len(self._values), None, None, None)
         cut_index, before, after = cut
         n0 = cut_index; n1 = len(self._values) - cut_index
-        epsilon = math.sqrt(0.5 * math.log(2.0 / self.delta) * (1 / n0 + 1 / n1))
+        # Hoeffding's inequality scales with the bounded value range R.
+        # Rate signals stay in [0, 1]; count/duration signals use the observed
+        # window spread (floored by a signal-specific minimum scale) so normal
+        # jitter in counts/seconds does not trigger false drift.
+        if self.signal in {"technical_failure_rate", "connection_rate"}:
+            value_range = 1.0
+        else:
+            observed_span = max(self._values) - min(self._values)
+            value_range = max(observed_span, SIGNAL_DEFAULT_RANGES.get(self.signal, 1.0))
+        epsilon = value_range * math.sqrt(0.5 * math.log(2.0 / self.delta) * (1 / n0 + 1 / n1))
         drift = abs(after - before) > epsilon
         if drift:
             keep = list(self._values)[cut_index:]
@@ -146,3 +163,136 @@ def evaluate_signals(rows: Iterable[dict], *, delta: float = 0.002) -> list[dict
             signals[name] = result.__dict__
         output.append({"bucket_time": row.get("bucket_time"), "signals": signals, "mode": "DRIFT_SIGNAL_ONLY"})
     return output
+
+
+class TimeConditionedADWIN:
+    """Track concept drift independently per (scope, entity_id, hour_of_day).
+
+    In an outbound call center, diurnal swings (e.g. 10:00 Golden Hour vs
+    12:00 lunch) are expected seasonality, not concept drift. By isolating one
+    ADWIN window per hour slot and excluding CONFIRMED anomalies, drift is
+    detected only when a specific hour's behavior shifts persistently across
+    multiple days.
+    """
+
+    def __init__(
+        self,
+        *,
+        signals: tuple[str, ...] = SIGNALS,
+        delta: float = 0.05,
+        max_window: int = 128,
+        min_subwindow: int = 5,
+        excluded_statuses: frozenset[str] = frozenset({"CONFIRMED"}),
+    ):
+        for sig in signals:
+            if sig not in SIGNALS:
+                raise ValueError(f"unsupported ADWIN signal: {sig}")
+        self.signals = tuple(signals)
+        self.delta = float(delta)
+        self.max_window = int(max_window)
+        self.min_subwindow = int(min_subwindow)
+        self.excluded_statuses = frozenset(excluded_statuses)
+        self._detectors: dict[tuple[str, str, int, str], ADWINSignal] = {}
+        self._slot_days: dict[tuple[str, str, int], set[str]] = {}
+        self._slot_drift_days: dict[tuple[str, str, int], set[str]] = {}
+
+    def _detector(self, scope: str, entity_id: str, hour: int, signal: str) -> ADWINSignal:
+        key = (scope, entity_id, hour, signal)
+        if key not in self._detectors:
+            self._detectors[key] = ADWINSignal(
+                signal=signal,
+                delta=self.delta,
+                max_window=self.max_window,
+                min_subwindow=self.min_subwindow,
+            )
+        return self._detectors[key]
+
+    @staticmethod
+    def _parse_bucket_time(value: Any) -> datetime:
+        if isinstance(value, datetime):
+            return value
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+
+    def update_row(self, row: dict[str, Any]) -> dict[str, Any]:
+        """Update only the matching (scope, entity_id, hour) ADWIN slot."""
+        bucket_dt = self._parse_bucket_time(row["bucket_time"])
+        scope = str(row.get("scope", "SYSTEM"))
+        entity_id = str(row.get("entity_id", scope))
+        hour = int(row.get("hour", bucket_dt.hour))
+        day_str = bucket_dt.date().isoformat()
+        slot_key = (scope, entity_id, hour)
+
+        # Never feed confirmed anomalies into the drift detector; otherwise
+        # short outages can contaminate the slot baseline.
+        if row.get("label_status") in self.excluded_statuses or row.get("confirmed_anomaly") is True:
+            return {
+                "bucket_time": bucket_dt.isoformat(),
+                "scope": scope,
+                "entity_id": entity_id,
+                "hour": hour,
+                "day": day_str,
+                "status": "EXCLUDED_CONFIRMED_ANOMALY",
+                "signals": {},
+                "drifted_signals": [],
+                "mode": "DRIFT_SIGNAL_ONLY",
+            }
+
+        self._slot_days.setdefault(slot_key, set()).add(day_str)
+        signal_outputs: dict[str, Any] = {}
+        drifted_signals: list[str] = []
+        for name in self.signals:
+            value = row.get(name)
+            if value is None:
+                signal_outputs[name] = {"status": "UNAVAILABLE"}
+                continue
+            detector = self._detector(scope, entity_id, hour, name)
+            res = detector.update(
+                float(value),
+                bucket_time=bucket_dt,
+                observation_id=row.get("observation_id"),
+                revision=int(row.get("revision", 0)),
+            )
+            signal_outputs[name] = res.__dict__
+            if res.drift:
+                drifted_signals.append(name)
+
+        if drifted_signals:
+            self._slot_drift_days.setdefault(slot_key, set()).add(day_str)
+
+        return {
+            "bucket_time": bucket_dt.isoformat(),
+            "scope": scope,
+            "entity_id": entity_id,
+            "hour": hour,
+            "day": day_str,
+            "status": "DRIFT_DETECTED" if drifted_signals else "STABLE",
+            "signals": signal_outputs,
+            "drifted_signals": drifted_signals,
+            "observed_days_in_slot": len(self._slot_days.get(slot_key, set())),
+            "drift_days_in_slot": len(self._slot_drift_days.get(slot_key, set())),
+            "mode": "DRIFT_SIGNAL_ONLY",
+        }
+
+    def evaluate_rows(self, rows: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+        ordered = sorted(
+            rows,
+            key=lambda r: (str(r.get("bucket_time", "")), str(r.get("observation_id", ""))),
+        )
+        return [self.update_row(row) for row in ordered]
+
+    def slot_summary(self) -> dict[str, dict[str, Any]]:
+        summary: dict[str, dict[str, Any]] = {}
+        for slot_key, days in sorted(self._slot_days.items()):
+            scope, entity_id, hour = slot_key
+            drift_days = sorted(self._slot_drift_days.get(slot_key, set()))
+            label = f"{scope}:{entity_id}:h{hour:02d}"
+            summary[label] = {
+                "scope": scope,
+                "entity_id": entity_id,
+                "hour": hour,
+                "observed_days": len(days),
+                "drift_days": drift_days,
+                "drift_day_count": len(drift_days),
+                "has_drift": bool(drift_days),
+            }
+        return summary

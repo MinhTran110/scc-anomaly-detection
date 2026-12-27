@@ -30,7 +30,10 @@ def connection_args():
 
 
 def migration_files():
-    return sorted(MIGRATIONS.glob("[0-9][0-9][0-9]_*.sql"))
+    return sorted(
+        path for path in MIGRATIONS.glob("[0-9][0-9][0-9]_*.sql")
+        if not path.name.endswith("_down.sql")
+    )
 
 
 def main() -> None:

@@ -12,7 +12,16 @@ def test_adwin_tracks_only_declared_numeric_signals():
 
 
 def test_adwin_signal_and_learning_controller_do_not_predict_or_update():
-    rows = [{"bucket_time": str(i), "technical_failure_rate": 0.01, "connection_rate": 0.9, "total_calls": 100, "avg_duration_seconds": 60} for i in range(12)]
+    rows = [
+        {
+            "bucket_time": f"2027-03-01T09:{i:02d}:00+00:00",
+            "technical_failure_rate": 0.01,
+            "connection_rate": 0.9,
+            "total_calls": 100,
+            "avg_duration_seconds": 60,
+        }
+        for i in range(12)
+    ]
     signals = evaluate_signals(rows, delta=0.05)
     decision = assess_drift(signals)
     assert all(row["mode"] == "DRIFT_SIGNAL_ONLY" for row in signals)

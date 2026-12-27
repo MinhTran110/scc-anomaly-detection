@@ -147,3 +147,182 @@ def evaluate_candidate(
         recommendation="ACCEPT_CANDIDATE" if qualifies else "REJECT_CANDIDATE",
         accepted=False,
     )
+
+
+@dataclass(frozen=True)
+class TimeSlotAdaptationCandidate:
+    """Versioned shadow baseline that adapts only approved drifted hour slots.
+
+    Untouched hours remain identical to ``parent_hour_profiles`` and the
+    previous version is recorded in ``rollback_version`` for instant revert.
+    """
+
+    candidate_id: str
+    parent_version: str
+    candidate_version: str
+    rollback_version: str
+    adapted_hours: tuple[int, ...]
+    unchanged_hours: tuple[int, ...]
+    hour_profiles: dict[str, dict[str, float]]
+    z_threshold: float
+    failure_rate_ceiling: float
+    min_duration_floor: float
+    created_at: str
+    mode: str = "SHADOW_ONLY"
+
+    def predict_row(self, row: dict[str, Any]) -> bool:
+        """Predict anomaly on one event-time bucket using its hour profile."""
+        hour_key = str(int(row["hour"]))
+        profile = self.hour_profiles.get(hour_key)
+        calls_total = float(row.get("total_calls", row.get("calls_total", 0.0)))
+        failure_rate = float(row.get("technical_failure_rate", 0.0))
+        duration = float(row.get("avg_duration_seconds", 60.0))
+
+        # Hard call-outcome safety guards stay active regardless of volume shift.
+        if failure_rate >= self.failure_rate_ceiling:
+            return True
+        if calls_total >= 50 and duration <= self.min_duration_floor:
+            return True
+        if profile is None:
+            return False
+
+        mu = float(profile["mean"])
+        sd = max(float(profile["stddev"]), 10.0)
+        return abs(calls_total - mu) > self.z_threshold * sd
+
+
+def build_time_slot_candidate(
+    parent_hour_profiles: dict[str, dict[str, float]],
+    post_drift_rows_by_hour: dict[int, Sequence[dict[str, Any]]],
+    *,
+    parent_version: str = "baseline_v1",
+    candidate_version: str = "baseline_v2_shadow",
+    z_threshold: float = 2.5,
+    failure_rate_ceiling: float = 0.20,
+    min_duration_floor: float = 5.0,
+) -> TimeSlotAdaptationCandidate:
+    """Build a shadow candidate updating only the explicitly approved hours."""
+    merged: dict[str, dict[str, float]] = {
+        str(h): {"mean": float(p["mean"]), "stddev": float(p["stddev"])}
+        for h, p in parent_hour_profiles.items()
+    }
+    adapted_hours: list[int] = []
+    for hour, rows in sorted(post_drift_rows_by_hour.items()):
+        clean_values = [
+            float(r.get("total_calls", r.get("calls_total")))
+            for r in rows
+            if r.get("confirmed_anomaly") is not True
+            and r.get("label_status") != "CONFIRMED"
+            and (r.get("total_calls") is not None or r.get("calls_total") is not None)
+        ]
+        if len(clean_values) < 2:
+            raise ValueError(f"hour={hour} requires at least 2 clean post-drift observations")
+        merged[str(int(hour))] = {
+            "mean": round(mean(clean_values), 4),
+            "stddev": round(pstdev(clean_values), 4),
+        }
+        adapted_hours.append(int(hour))
+
+    unchanged_hours = sorted(
+        int(h) for h in merged.keys() if int(h) not in set(adapted_hours)
+    )
+    signature = f"{parent_version}|{candidate_version}|{adapted_hours}|{merged!r}".encode()
+    candidate_id = "slot-adapt-" + sha256(signature).hexdigest()[:16]
+    return TimeSlotAdaptationCandidate(
+        candidate_id=candidate_id,
+        parent_version=parent_version,
+        candidate_version=candidate_version,
+        rollback_version=parent_version,
+        adapted_hours=tuple(adapted_hours),
+        unchanged_hours=tuple(unchanged_hours),
+        hour_profiles=merged,
+        z_threshold=float(z_threshold),
+        failure_rate_ceiling=float(failure_rate_ceiling),
+        min_duration_floor=float(min_duration_floor),
+        created_at=datetime.now(timezone.utc).isoformat(),
+    )
+
+
+def evaluate_time_slot_candidate(
+    candidate: TimeSlotAdaptationCandidate,
+    parent_hour_profiles: dict[str, dict[str, float]],
+    holdout_rows: Sequence[dict[str, Any]],
+    *,
+    controller_action: str = "RECOMMEND_REVIEW",
+    min_f1_improvement: float = 0.02,
+) -> dict[str, Any]:
+    """Compare parent vs time-slot candidate on an independent labeled holdout."""
+    parent_baseline = TimeSlotAdaptationCandidate(
+        candidate_id="parent-" + candidate.parent_version,
+        parent_version=candidate.parent_version,
+        candidate_version=candidate.parent_version,
+        rollback_version=candidate.parent_version,
+        adapted_hours=(),
+        unchanged_hours=tuple(sorted(int(h) for h in parent_hour_profiles.keys())),
+        hour_profiles={
+            str(h): {"mean": float(p["mean"]), "stddev": float(p["stddev"])}
+            for h, p in parent_hour_profiles.items()
+        },
+        z_threshold=candidate.z_threshold,
+        failure_rate_ceiling=candidate.failure_rate_ceiling,
+        min_duration_floor=candidate.min_duration_floor,
+        created_at=candidate.created_at,
+    )
+
+    labels = [bool(row["label"]) for row in holdout_rows]
+    current_preds = [parent_baseline.predict_row(row) for row in holdout_rows]
+    candidate_preds = [candidate.predict_row(row) for row in holdout_rows]
+
+    current_metrics = _metrics(current_preds, labels)
+    candidate_metrics = _metrics(candidate_preds, labels)
+    holdout_days = max(1, len({str(row.get("bucket_time", ""))[:10] for row in holdout_rows if row.get("bucket_time")}))
+
+    # Verify untouched hours did not degrade.
+    untouched_degraded = False
+    by_hour: dict[str, dict[str, Any]] = {}
+    for hour in sorted({int(row["hour"]) for row in holdout_rows}):
+        idxs = [i for i, row in enumerate(holdout_rows) if int(row["hour"]) == hour]
+        h_labels = [labels[i] for i in idxs]
+        h_cur = _metrics([current_preds[i] for i in idxs], h_labels)
+        h_cand = _metrics([candidate_preds[i] for i in idxs], h_labels)
+        if hour in candidate.unchanged_hours and (h_cand.fp > h_cur.fp or h_cand.fn > h_cur.fn):
+            untouched_degraded = True
+        by_hour[str(hour)] = {
+            "adapted": hour in candidate.adapted_hours,
+            "current": asdict(h_cur),
+            "candidate": asdict(h_cand),
+        }
+
+    improvement_f1 = candidate_metrics.f1 - current_metrics.f1
+    qualifies = (
+        controller_action == "RECOMMEND_REVIEW"
+        and not untouched_degraded
+        and improvement_f1 >= min_f1_improvement
+        and candidate_metrics.false_positive_rate <= current_metrics.false_positive_rate
+        and candidate_metrics.recall >= current_metrics.recall
+    )
+    return {
+        "candidate_id": candidate.candidate_id,
+        "parent_version": candidate.parent_version,
+        "candidate_version": candidate.candidate_version,
+        "rollback_version": candidate.rollback_version,
+        "adapted_hours": list(candidate.adapted_hours),
+        "unchanged_hours": list(candidate.unchanged_hours),
+        "controller_action": controller_action,
+        "untouched_hours_degraded": untouched_degraded,
+        "current": {
+            **asdict(current_metrics),
+            "false_alarms_per_day": round(current_metrics.fp / holdout_days, 3),
+        },
+        "candidate": {
+            **asdict(candidate_metrics),
+            "false_alarms_per_day": round(candidate_metrics.fp / holdout_days, 3),
+        },
+        "by_hour": by_hour,
+        "improvement_f1": round(improvement_f1, 6),
+        "recommendation": "ACCEPT_CANDIDATE" if qualifies else "REJECT_CANDIDATE",
+        "accepted": False,
+        "model_update": False,
+        "threshold_update": False,
+        "mode": "SHADOW_ONLY",
+    }

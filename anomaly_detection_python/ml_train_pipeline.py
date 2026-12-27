@@ -209,6 +209,95 @@ def split_temporal(df: pd.DataFrame, feature_cols: list, train_ratio: float = 0.
     return train_df, test_df, X_train, y_train, X_test, y_test
 
 
+def split_train_val_test(
+    df: pd.DataFrame,
+    feature_cols: list,
+    *,
+    train_ratio: float = 0.60,
+    val_ratio: float = 0.20,
+    exclude_train_anomalies: bool = True,
+    label_col: str = "is_anomaly_gt",
+):
+    """Chronological 3-way split (Train / Validation / Test) without leakage.
+
+    - Train: learns normal behavior; optionally excludes confirmed anomalies so
+      outages do not corrupt the learned baseline.
+    - Validation: used strictly to select the decision threshold & FPR budget.
+    - Test: frozen holdout evaluated once with the validation-selected threshold.
+    """
+    if not (0.0 < train_ratio < 1.0 and 0.0 < val_ratio < 1.0 and train_ratio + val_ratio < 1.0):
+        raise ValueError("train_ratio and val_ratio must be positive and sum to < 1.0")
+    ordered = df.sort_values("bucket_time").reset_index(drop=True)
+    n_total = len(ordered)
+    i_train = int(n_total * train_ratio)
+    i_val = int(n_total * (train_ratio + val_ratio))
+
+    raw_train = ordered.iloc[:i_train].copy()
+    val_df = ordered.iloc[i_train:i_val].copy()
+    test_df = ordered.iloc[i_val:].copy()
+
+    if exclude_train_anomalies and label_col in raw_train.columns:
+        train_df = raw_train[raw_train[label_col] == 0].copy()
+    else:
+        train_df = raw_train
+
+    return {
+        "train_df": train_df,
+        "val_df": val_df,
+        "test_df": test_df,
+        "X_train": train_df[feature_cols].values,
+        "y_train": train_df[label_col].values if label_col in train_df.columns else None,
+        "X_val": val_df[feature_cols].values,
+        "y_val": val_df[label_col].values if label_col in val_df.columns else None,
+        "X_test": test_df[feature_cols].values,
+        "y_test": test_df[label_col].values if label_col in test_df.columns else None,
+    }
+
+
+def select_threshold_on_validation(
+    scores: np.ndarray,
+    labels: np.ndarray,
+    *,
+    higher_is_anomaly: bool = False,
+    max_fpr: float = 0.05,
+) -> dict:
+    """Select an anomaly score threshold using ONLY validation scores & labels."""
+    scores_arr = np.asarray(scores, dtype=float)
+    labels_arr = np.asarray(labels, dtype=int)
+    if len(scores_arr) == 0 or len(scores_arr) != len(labels_arr):
+        raise ValueError("scores and labels must be non-empty and equal length")
+
+    best = None
+    for candidate in np.unique(scores_arr):
+        preds = (scores_arr >= candidate) if higher_is_anomaly else (scores_arr <= candidate)
+        preds_int = preds.astype(int)
+        tp = int(((preds_int == 1) & (labels_arr == 1)).sum())
+        fp = int(((preds_int == 1) & (labels_arr == 0)).sum())
+        tn = int(((preds_int == 0) & (labels_arr == 0)).sum())
+        fn = int(((preds_int == 0) & (labels_arr == 1)).sum())
+        fpr = fp / (fp + tn) if (fp + tn) else 0.0
+        precision = tp / (tp + fp) if (tp + fp) else 0.0
+        recall = tp / (tp + fn) if (tp + fn) else 0.0
+        f1 = 2 * precision * recall / (precision + recall) if (precision + recall) else 0.0
+        row = {
+            "threshold": float(candidate),
+            "f1": round(f1, 6),
+            "precision": round(precision, 6),
+            "recall": round(recall, 6),
+            "fpr": round(fpr, 6),
+            "meets_fpr_budget": fpr <= max_fpr,
+        }
+        if best is None:
+            best = row
+        else:
+            # Prefer candidates within FPR budget, then higher F1, then lower FPR.
+            key_new = (row["meets_fpr_budget"], row["f1"], -row["fpr"])
+            key_old = (best["meets_fpr_budget"], best["f1"], -best["fpr"])
+            if key_new > key_old:
+                best = row
+    return best
+
+
 # ======================================================================================
 # GIAI ĐOẠN 4: CHUẨN HÓA DỮ LIỆU (ROBUST SCALER PIPELINE)
 # ======================================================================================

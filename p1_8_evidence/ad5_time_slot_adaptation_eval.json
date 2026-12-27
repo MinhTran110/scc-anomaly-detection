@@ -1,0 +1,335 @@
+{
+  "protocol": "ad5.time_slot_adaptation.v1",
+  "mode": "OFFLINE_SHADOW_ONLY",
+  "stream_rows": 256,
+  "holdout_rows": 64,
+  "slot_drift_summary": {
+    "SYSTEM:SYSTEM:h10": {
+      "scope": "SYSTEM",
+      "entity_id": "SYSTEM",
+      "hour": 10,
+      "observed_days": 16,
+      "drift_days": [],
+      "drift_day_count": 0,
+      "has_drift": false
+    },
+    "SYSTEM:SYSTEM:h12": {
+      "scope": "SYSTEM",
+      "entity_id": "SYSTEM",
+      "hour": 12,
+      "observed_days": 16,
+      "drift_days": [],
+      "drift_day_count": 0,
+      "has_drift": false
+    },
+    "SYSTEM:SYSTEM:h14": {
+      "scope": "SYSTEM",
+      "entity_id": "SYSTEM",
+      "hour": 14,
+      "observed_days": 16,
+      "drift_days": [
+        "2027-03-18",
+        "2027-03-19",
+        "2027-03-22"
+      ],
+      "drift_day_count": 3,
+      "has_drift": true
+    },
+    "SYSTEM:SYSTEM:h15": {
+      "scope": "SYSTEM",
+      "entity_id": "SYSTEM",
+      "hour": 15,
+      "observed_days": 16,
+      "drift_days": [
+        "2027-03-19",
+        "2027-03-22"
+      ],
+      "drift_day_count": 2,
+      "has_drift": true
+    }
+  },
+  "controller_decisions": {
+    "h10": {
+      "scope": "SYSTEM",
+      "entity_id": "SYSTEM",
+      "hour": 10,
+      "action": "SUPPRESS_UPDATE",
+      "reason": "No drift detected in this hour slot",
+      "drift_event_count": 0,
+      "sustained_days": 6,
+      "min_sustained_days": 3,
+      "call_outcome_health": {
+        "healthy": true,
+        "mean_technical_failure_rate": 0.016395,
+        "mean_connection_rate": 0.721951,
+        "mean_avg_duration_seconds": 65.17,
+        "violations": []
+      },
+      "noc_feedback": {
+        "false_positive_reviews": 0,
+        "confirmed_anomaly_reviews": 0
+      },
+      "model_update": false,
+      "threshold_update": false,
+      "mode": "SHADOW_ONLY"
+    },
+    "h12": {
+      "scope": "SYSTEM",
+      "entity_id": "SYSTEM",
+      "hour": 12,
+      "action": "SUPPRESS_UPDATE",
+      "reason": "No drift detected in this hour slot",
+      "drift_event_count": 0,
+      "sustained_days": 6,
+      "min_sustained_days": 3,
+      "call_outcome_health": {
+        "healthy": true,
+        "mean_technical_failure_rate": 0.017066,
+        "mean_connection_rate": 0.701318,
+        "mean_avg_duration_seconds": 65.28,
+        "violations": []
+      },
+      "noc_feedback": {
+        "false_positive_reviews": 0,
+        "confirmed_anomaly_reviews": 0
+      },
+      "model_update": false,
+      "threshold_update": false,
+      "mode": "SHADOW_ONLY"
+    },
+    "h14": {
+      "scope": "SYSTEM",
+      "entity_id": "SYSTEM",
+      "hour": 14,
+      "action": "RECOMMEND_REVIEW",
+      "reason": "Sustained healthy regime shift at hour=14 across 6 days; eligible for shadow candidate build and holdout review",
+      "drift_event_count": 11,
+      "sustained_days": 6,
+      "min_sustained_days": 3,
+      "call_outcome_health": {
+        "healthy": true,
+        "mean_technical_failure_rate": 0.017155,
+        "mean_connection_rate": 0.731621,
+        "mean_avg_duration_seconds": 67.77,
+        "violations": []
+      },
+      "noc_feedback": {
+        "false_positive_reviews": 0,
+        "confirmed_anomaly_reviews": 0
+      },
+      "model_update": false,
+      "threshold_update": false,
+      "mode": "SHADOW_ONLY"
+    },
+    "h15": {
+      "scope": "SYSTEM",
+      "entity_id": "SYSTEM",
+      "hour": 15,
+      "action": "SUPPRESS_UPDATE",
+      "reason": "Unhealthy call outcomes detected; refusing to learn anomaly/outage as baseline",
+      "drift_event_count": 8,
+      "sustained_days": 6,
+      "min_sustained_days": 3,
+      "call_outcome_health": {
+        "healthy": false,
+        "mean_technical_failure_rate": 0.018787,
+        "mean_connection_rate": 0.396182,
+        "mean_avg_duration_seconds": 13.55,
+        "violations": [
+          "mean_connection_rate=0.3962<0.45",
+          "mean_avg_duration_seconds=13.55<15.0"
+        ]
+      },
+      "noc_feedback": {
+        "false_positive_reviews": 0,
+        "confirmed_anomaly_reviews": 0
+      },
+      "model_update": false,
+      "threshold_update": false,
+      "mode": "SHADOW_ONLY"
+    }
+  },
+  "candidate_hour_profiles": {
+    "10": {
+      "mean": 350.0,
+      "stddev": 22.0
+    },
+    "12": {
+      "mean": 80.0,
+      "stddev": 12.0
+    },
+    "14": {
+      "mean": 380.4787,
+      "stddev": 14.876
+    },
+    "15": {
+      "mean": 220.0,
+      "stddev": 18.0
+    }
+  },
+  "holdout_evaluation": {
+    "candidate_id": "slot-adapt-66264c83ac969f02",
+    "parent_version": "baseline_v1",
+    "candidate_version": "baseline_v2_shadow",
+    "rollback_version": "baseline_v1",
+    "adapted_hours": [
+      14
+    ],
+    "unchanged_hours": [
+      10,
+      12,
+      15
+    ],
+    "controller_action": "RECOMMEND_REVIEW",
+    "untouched_hours_degraded": false,
+    "current": {
+      "rows": 64,
+      "tp": 6,
+      "fp": 14,
+      "tn": 44,
+      "fn": 0,
+      "precision": 0.3,
+      "recall": 1.0,
+      "f1": 0.4615384615384615,
+      "false_positive_rate": 0.2413793103448276,
+      "missed_drift_rate": 0.0,
+      "false_alarms_per_day": 3.5
+    },
+    "candidate": {
+      "rows": 64,
+      "tp": 6,
+      "fp": 0,
+      "tn": 58,
+      "fn": 0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1": 1.0,
+      "false_positive_rate": 0.0,
+      "missed_drift_rate": 0.0,
+      "false_alarms_per_day": 0.0
+    },
+    "by_hour": {
+      "10": {
+        "adapted": false,
+        "current": {
+          "rows": 16,
+          "tp": 0,
+          "fp": 0,
+          "tn": 16,
+          "fn": 0,
+          "precision": 0.0,
+          "recall": 0.0,
+          "f1": 0.0,
+          "false_positive_rate": 0.0,
+          "missed_drift_rate": 0.0
+        },
+        "candidate": {
+          "rows": 16,
+          "tp": 0,
+          "fp": 0,
+          "tn": 16,
+          "fn": 0,
+          "precision": 0.0,
+          "recall": 0.0,
+          "f1": 0.0,
+          "false_positive_rate": 0.0,
+          "missed_drift_rate": 0.0
+        }
+      },
+      "12": {
+        "adapted": false,
+        "current": {
+          "rows": 16,
+          "tp": 2,
+          "fp": 0,
+          "tn": 14,
+          "fn": 0,
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "false_positive_rate": 0.0,
+          "missed_drift_rate": 0.0
+        },
+        "candidate": {
+          "rows": 16,
+          "tp": 2,
+          "fp": 0,
+          "tn": 14,
+          "fn": 0,
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "false_positive_rate": 0.0,
+          "missed_drift_rate": 0.0
+        }
+      },
+      "14": {
+        "adapted": true,
+        "current": {
+          "rows": 16,
+          "tp": 2,
+          "fp": 14,
+          "tn": 0,
+          "fn": 0,
+          "precision": 0.125,
+          "recall": 1.0,
+          "f1": 0.2222222222222222,
+          "false_positive_rate": 1.0,
+          "missed_drift_rate": 0.0
+        },
+        "candidate": {
+          "rows": 16,
+          "tp": 2,
+          "fp": 0,
+          "tn": 14,
+          "fn": 0,
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "false_positive_rate": 0.0,
+          "missed_drift_rate": 0.0
+        }
+      },
+      "15": {
+        "adapted": false,
+        "current": {
+          "rows": 16,
+          "tp": 2,
+          "fp": 0,
+          "tn": 14,
+          "fn": 0,
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "false_positive_rate": 0.0,
+          "missed_drift_rate": 0.0
+        },
+        "candidate": {
+          "rows": 16,
+          "tp": 2,
+          "fp": 0,
+          "tn": 14,
+          "fn": 0,
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "false_positive_rate": 0.0,
+          "missed_drift_rate": 0.0
+        }
+      }
+    },
+    "improvement_f1": 0.538462,
+    "recommendation": "ACCEPT_CANDIDATE",
+    "accepted": false,
+    "model_update": false,
+    "threshold_update": false,
+    "mode": "SHADOW_ONLY"
+  },
+  "promotion_allowed": false,
+  "model_update": false,
+  "threshold_update": false,
+  "limitations": [
+    "Simulated diurnal/regime-shift fixture; production promotion requires reviewed real-world labels.",
+    "Shadow candidate never mutates production thresholds automatically."
+  ]
+}
