@@ -124,21 +124,29 @@ def probe_redis_telemetry() -> dict[str, Any]:
         client.ping()
         ms = round((time.perf_counter() - t0) * 1000.0, 2)
         xlen = 0
+        dlq_len = 0
         groups_info = []
         try:
             xlen = int(client.xlen(stream_name))
+            dlq_len = int(client.xlen(f"{stream_name}:dlq"))
             for grp in client.xinfo_groups(stream_name):
                 groups_info.append(f"{grp.get('name')}(pending={grp.get('pending', 0)},lag={grp.get('lag', 0)})")
         except Exception:
             pass
         client.close()
+        detail = f"Stream {stream_name}: {xlen} entries"
+        if groups_info:
+            detail += f" · {', '.join(groups_info)}"
+        if dlq_len > 0:
+            detail += f" · DLQ={dlq_len}"
         return {
             "up": True,
             "endpoint": f"{host}:{port}",
             "latency_ms": ms,
             "xlen": xlen,
+            "dlq_len": dlq_len,
             "groups": groups_info,
-            "detail": f"Stream {stream_name}: {xlen} entries" + (f" · {', '.join(groups_info)}" if groups_info else ""),
+            "detail": detail,
         }
     except Exception as exc:
         return {
@@ -302,6 +310,8 @@ class PostgresRuntimeAdapter:
                 ts_cnt = int(cur.fetchone()[0])
                 cur.execute("SELECT COUNT(*) FROM public.runtime_anomalies")
                 inc_cnt = int(cur.fetchone()[0])
+                cur.execute("SELECT COUNT(*) FROM public.runtime_anomalies WHERE review_label = 'UNREVIEWED'")
+                unreviewed_cnt = int(cur.fetchone()[0])
                 active_ver, _ = self._active_hour_profiles(cur)
         reconcile = self.reconcile_raw_vs_aggregate()
         return {
@@ -315,6 +325,7 @@ class PostgresRuntimeAdapter:
                 "calls_stream": calls_cnt,
                 "call_timeseries": ts_cnt,
                 "detection_incidents": inc_cnt,
+                "unreviewed_incidents": unreviewed_cnt,
             },
             "reconciliation": reconcile,
         }
@@ -1416,12 +1427,16 @@ class PostgresRuntimeAdapter:
         tel = collect_host_telemetry()
         redis_probe = probe_redis_telemetry()
         t0 = time.perf_counter()
-        pg_ok, pg_ms, pg_ver, pg_conns = False, None, "unknown", 0
+        pg_ok, pg_ms, pg_ver, pg_conns, rebuild_pending, rebuild_failed = False, None, "unknown", 0, 0, 0
         try:
             with self._connect() as conn:
                 with conn.cursor() as cur:
                     cur.execute("SELECT current_setting('server_version'), (SELECT COUNT(*) FROM pg_stat_activity WHERE datname = current_database())")
                     pg_ver, pg_conns = cur.fetchone()
+                    cur.execute(
+                        "SELECT COUNT(*) FILTER (WHERE status = 'PENDING'), COUNT(*) FILTER (WHERE status = 'FAILED') FROM public.aggregate_rebuild_queue"
+                    )
+                    rebuild_pending, rebuild_failed = cur.fetchone()
                     pg_ms = round((time.perf_counter() - t0) * 1000.0, 2)
                     pg_ok = True
         except Exception:
@@ -1465,7 +1480,7 @@ class PostgresRuntimeAdapter:
                     "cpu": tel["cpu"],
                     "memory": tel["memory"],
                     "last_heartbeat": now_iso,
-                    "detail": f"ML Engine ready={h['ml_inference_ready']} · ADWIN/HST shadow-only",
+                    "detail": f"ML Engine ready={h['ml_inference_ready']} · ADWIN/HST shadow-only · rebuild_queue(pending={rebuild_pending}, failed={rebuild_failed})",
                 },
                 {
                     "name": "Redis Stream (scc_call_stream)",

@@ -42,7 +42,12 @@ export interface HealthData {
   storage_backend: string
   ml_inference_ready: boolean
   active_baseline_version: string
-  counts: { calls_stream: number; call_timeseries: number; detection_incidents: number }
+  counts: {
+    calls_stream: number
+    call_timeseries: number
+    detection_incidents: number
+    unreviewed_incidents?: number
+  }
   reconciliation: { status: string; raw_buckets: number; agg_buckets: number; mismatch_count: number }
 }
 

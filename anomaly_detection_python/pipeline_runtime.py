@@ -686,6 +686,11 @@ class PipelineRuntime:
             calls_cnt = int(self._conn.execute("SELECT COUNT(*) FROM calls_stream").fetchone()[0])
             ts_cnt = int(self._conn.execute("SELECT COUNT(*) FROM call_timeseries").fetchone()[0])
             inc_cnt = int(self._conn.execute("SELECT COUNT(*) FROM detection_incidents").fetchone()[0])
+            unreviewed_cnt = int(
+                self._conn.execute(
+                    "SELECT COUNT(*) FROM detection_incidents WHERE review_label = 'UNREVIEWED'"
+                ).fetchone()[0]
+            )
             active_ver, _ = self._active_hour_profiles()
             reconcile = self.reconcile_raw_vs_aggregate()
         return {
@@ -700,6 +705,7 @@ class PipelineRuntime:
                 "calls_stream": calls_cnt,
                 "call_timeseries": ts_cnt,
                 "detection_incidents": inc_cnt,
+                "unreviewed_incidents": unreviewed_cnt,
             },
             "reconciliation": reconcile,
         }

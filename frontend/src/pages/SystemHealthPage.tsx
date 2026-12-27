@@ -35,31 +35,36 @@ export function SystemHealthPage() {
           <table className="dense-table">
             <thead>
               <tr>
-                <th>Component</th>
+                <th>Component &amp; Endpoint</th>
                 <th>Status</th>
-                <th>Endpoint</th>
-                <th>Probe Latency</th>
+                <th>Latency / Heartbeat</th>
                 <th>Throughput / State</th>
                 <th>CPU / Memory</th>
-                <th>Last Heartbeat</th>
                 <th>Details</th>
               </tr>
             </thead>
             <tbody>
               {data.services.map((s) => (
                 <tr key={s.name}>
-                  <td><b>{s.name}</b></td>
+                  <td style={{ minWidth: 185 }}>
+                    <b>{s.name}</b>
+                    <div className="muted" style={{ fontSize: 11, marginTop: 2, overflowWrap: 'anywhere' }}><code>{s.endpoint}</code></div>
+                  </td>
                   <td>
                     <span className={`pill ${s.status === 'HEALTHY' ? 'green' : s.status === 'ON_DEMAND' ? 'blue' : 'amber'}`}>
                       {s.status}
                     </span>
                   </td>
-                  <td><code>{s.endpoint}</code></td>
-                  <td>{s.latency_ms != null ? `${s.latency_ms} ms` : '—'}</td>
-                  <td>{s.throughput}</td>
-                  <td className="muted"><code>{s.cpu}</code> / <code>{s.memory}</code></td>
-                  <td className="muted">{s.last_heartbeat ? formatTimestamp(s.last_heartbeat, prefs.timezone) : '—'}</td>
-                  <td className="muted">{s.detail}</td>
+                  <td style={{ whiteSpace: 'nowrap' }}>
+                    <div><b>{s.latency_ms != null ? `${s.latency_ms} ms` : '—'}</b></div>
+                    <div className="muted" style={{ fontSize: 11 }}>{s.last_heartbeat ? formatTimestamp(s.last_heartbeat, prefs.timezone) : '—'}</div>
+                  </td>
+                  <td style={{ minWidth: 130 }}>{s.throughput}</td>
+                  <td className="muted" style={{ whiteSpace: 'nowrap' }}>
+                    <div><code>{s.cpu}</code></div>
+                    <div style={{ marginTop: 2 }}><code>{s.memory}</code></div>
+                  </td>
+                  <td className="muted" style={{ minWidth: 210, overflowWrap: 'anywhere', lineHeight: 1.4 }}>{s.detail}</td>
                 </tr>
               ))}
             </tbody>

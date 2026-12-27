@@ -88,9 +88,16 @@ def get_profile(name: str = "legacy_compatible") -> ScenarioProfile:
 
 
 class MockCDRGenerator:
-    def __init__(self, *, seed: int = 20261217, profile: str = "legacy_compatible"):
+    def __init__(
+        self,
+        *,
+        seed: int = 20261217,
+        profile: str = "legacy_compatible",
+        employee_ids: tuple[int, ...] = (2, 3, 4, 5, 6),
+    ):
         self.seed = int(seed)
         self.profile = get_profile(profile)
+        self.employee_ids = tuple(employee_ids) if employee_ids else (2, 3, 4, 5, 6)
         self.rng = random.Random(self.seed)
 
     def _active_campaign(self, start: datetime) -> int:
@@ -146,7 +153,7 @@ class MockCDRGenerator:
                 "call_id": call_id,
                 "campaign_id": self._active_campaign(start),
                 "customer_id": self.rng.randint(1, 100000),
-                "employee_id": self.rng.randint(1, 20),
+                "employee_id": self.rng.choice(self.employee_ids),
                 "start_time": start.strftime("%Y-%m-%d %H:%M:%S"),
                 "end_time": (start + timedelta(seconds=duration)).strftime("%Y-%m-%d %H:%M:%S"),
                 "duration": duration,
@@ -204,7 +211,7 @@ class MockCDRGenerator:
                 "call_id": call_id,
                 "campaign_id": self._active_campaign(start),
                 "customer_id": self.rng.randint(1, 100000),
-                "employee_id": self.rng.randint(1, 20),
+                "employee_id": self.rng.choice(self.employee_ids),
                 "start_time": start.isoformat(),
                 "end_time": (start + timedelta(seconds=duration)).isoformat(),
                 "duration": duration,

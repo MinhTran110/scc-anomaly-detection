@@ -59,6 +59,21 @@ def apply_base_schema() -> None:
     with psycopg2.connect(**db_args()) as conn:
         with conn.cursor() as cur:
             cur.execute(part1)
+            # Ensure staging/diversity campaigns (id 2, 3) exist for FK compatibility
+            # with MOCK_CDR_PROFILE=diverse_irregular without modifying timeseries.sql.
+            cur.execute(
+                """
+                INSERT INTO public.campaigns (campaign_id, campaign_name, description, start_date, status, manager_id, created_by)
+                OVERRIDING SYSTEM VALUE
+                VALUES
+                    (2, 'Outbound Retention Wave B', 'Staging campaign for diverse_irregular CDR profile', CURRENT_DATE, 'running', 1, 1),
+                    (3, 'Outbound Priority Callback C', 'Staging campaign for peak-slot burst profile', CURRENT_DATE, 'running', 1, 1)
+                ON CONFLICT (campaign_id) DO NOTHING
+                """
+            )
+            cur.execute(
+                "SELECT setval(pg_get_serial_sequence('public.campaigns', 'campaign_id'), COALESCE((SELECT MAX(campaign_id) FROM public.campaigns), 1), true)"
+            )
         conn.commit()
 
 

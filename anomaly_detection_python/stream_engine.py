@@ -100,9 +100,12 @@ class StreamEngine:
         if not self.use_redis or not self.redis_client:
             return []
         try:
+            kwargs = {"count": count}
+            if block_ms and block_ms > 0:
+                kwargs["block"] = block_ms
             return self.redis_client.xreadgroup(
                 "scc_aggregator_group", consumer,
-                {self.stream_key: ">"}, count=count, block=block_ms
+                {self.stream_key: ">"}, **kwargs
             )
         except Exception as exc:
             self.use_redis = False

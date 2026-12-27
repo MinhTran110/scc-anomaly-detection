@@ -80,11 +80,10 @@ export function IncidentsPage() {
           <table className="dense-table">
             <thead>
               <tr>
-                <th>ID</th>
-                <th>Severity</th>
+                <th>Incident</th>
                 <th>Status</th>
-                <th>Detection Time</th>
-                <th>Affected Scope / Carrier</th>
+                <th>Detected</th>
+                <th>Scope / Carrier</th>
                 <th>Error / Detector</th>
                 <th>Summary</th>
                 <th>Actions</th>
@@ -92,25 +91,33 @@ export function IncidentsPage() {
             </thead>
             <tbody>
               {incidents.length === 0 ? (
-                <tr><td colSpan={8} className="muted">No incidents recorded for the active criteria.</td></tr>
+                <tr><td colSpan={7} className="muted">No incidents recorded for the active criteria.</td></tr>
               ) : (
                 incidents.map((inc) => (
                   <tr key={inc.incident_id} className="clickable-row" onClick={() => setSelectedId(inc.incident_id)}>
-                    <td><b>#{inc.incident_id}</b></td>
-                    <td>
-                      <span className={`pill ${inc.severity === 'P1' ? 'red' : inc.severity === 'P2' ? 'amber' : 'purple'}`}>
-                        {inc.severity}
-                      </span>
+                    <td style={{ whiteSpace: 'nowrap' }}>
+                      <b>#{inc.incident_id}</b>
+                      <div style={{ marginTop: 4 }}>
+                        <span className={`pill ${inc.severity === 'P1' ? 'red' : inc.severity === 'P2' ? 'amber' : 'purple'}`}>
+                          {inc.severity}
+                        </span>
+                      </div>
                     </td>
                     <td>
                       <span className={`pill ${inc.review_label === 'CONFIRMED' ? 'red' : inc.review_label === 'FALSE_POSITIVE' ? 'green' : 'amber'}`}>
                         {inc.review_label}
                       </span>
                     </td>
-                    <td>{formatTimestamp(inc.bucket_time, prefs.timezone)}</td>
-                    <td><b>{inc.entity_id}</b> <span className="muted">({inc.entity_type})</span></td>
-                    <td><code>{inc.error_code ?? '—'}</code><div className="muted">{inc.detector_name}</div></td>
-                    <td style={{ maxWidth: 340 }}>{inc.top_reason}</td>
+                    <td style={{ whiteSpace: 'nowrap' }}>{formatTimestamp(inc.bucket_time, prefs.timezone)}</td>
+                    <td style={{ whiteSpace: 'nowrap' }}>
+                      <b>{inc.entity_id}</b>
+                      <div className="muted" style={{ fontSize: 11 }}>{inc.entity_type}</div>
+                    </td>
+                    <td style={{ minWidth: 145, overflowWrap: 'anywhere' }}>
+                      <code>{inc.error_code ?? '—'}</code>
+                      <div className="muted" style={{ fontSize: 11 }}>{inc.detector_name}</div>
+                    </td>
+                    <td style={{ minWidth: 220, lineHeight: 1.4 }}>{inc.top_reason}</td>
                     <td onClick={(e) => e.stopPropagation()}>
                       <button className="btn sm" onClick={() => setSelectedId(inc.incident_id)}>Investigate</button>
                     </td>
