@@ -18,7 +18,10 @@ frontend/dist/
 frontend/*.tsbuildinfo
 
 # Runtime Evidence Dumps, SQLite Ledgers & Logs
+local_runtime/
 *.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
 *.jsonl
 p1_6_evidence/
 p1_7_evidence/

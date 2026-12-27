@@ -1,0 +1,1212 @@
+"""Cross-platform decoupled 3-stage processing pipeline for SCC Outbound v2.
+
+Stage 1 (Source):       Generates or receives validated CDR batches (wall-clock UTC).
+Stage 2 (Ingest/Agg):   Idempotent persistence to calls_stream with conflict detection,
+                        incremental 15-min bucket aggregation into call_timeseries &
+                        call_timeseries_error_detail, plus raw-vs-agg reconciliation.
+Stage 3 (Detect/Adapt): Tier-1 P1.4 statistical detection (Wilson 95% + hourly baseline),
+                        Tier-2 ML/call-outcome risk detection (Isolation Forest + ASR/ACD),
+                        Tier-3 Time-Slot ADWIN + Health-Guarded Learning Controller +
+                        versioned baseline candidates with human-in-the-loop promote/rollback.
+
+Works identically on Windows and Linux. Uses local SQLite (WAL) by default for
+zero-friction local development, and mirrors the canonical PostgreSQL schema
+contracts so switching storage backends preserves all API & analytics semantics.
+"""
+from __future__ import annotations
+
+import json
+import os
+import platform
+import random
+import sqlite3
+import threading
+from collections import Counter, defaultdict
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+try:
+    from anomaly_detection_python.adwin_drift import TimeConditionedADWIN
+    from anomaly_detection_python.cdr_contract import validate_cdr
+    from anomaly_detection_python.daily_reporter import compute_dynamic_error_threshold
+    from anomaly_detection_python.duration_analytics import duration_summary, golden_hours, hourly_metrics
+    from anomaly_detection_python.learning_controller import assess_slot_adaptation
+    from anomaly_detection_python.ml_inference_engine import SCCAnomalyInferenceEngine
+    from anomaly_detection_python.model_adaptation import (
+        build_time_slot_candidate,
+        evaluate_time_slot_candidate,
+    )
+    from anomaly_detection_python.result_mapping import (
+        BUSINESS_FAILURE_RESULTS,
+        CONNECTED_RESULTS,
+        TECHNICAL_FAILURE_RESULTS,
+    )
+except ImportError:
+    from adwin_drift import TimeConditionedADWIN
+    from cdr_contract import validate_cdr
+    from daily_reporter import compute_dynamic_error_threshold
+    from duration_analytics import duration_summary, golden_hours, hourly_metrics
+    from learning_controller import assess_slot_adaptation
+    from ml_inference_engine import SCCAnomalyInferenceEngine
+    from model_adaptation import build_time_slot_candidate, evaluate_time_slot_candidate
+    from result_mapping import (
+        BUSINESS_FAILURE_RESULTS,
+        CONNECTED_RESULTS,
+        TECHNICAL_FAILURE_RESULTS,
+    )
+
+
+CARRIERS = ("VIETTEL", "VNPT", "MOBIFONE")
+NORMAL_RESULTS = ("ANSWERED", "NO_ANSWER", "BUSY", "CALLBACK_REQUESTED", "VOICEMAIL")
+TECH_ERRORS = tuple(sorted(TECHNICAL_FAILURE_RESULTS))
+
+DEFAULT_HOUR_PROFILES: dict[str, dict[str, float]] = {
+    "8": {"mean": 180.0, "stddev": 20.0},
+    "9": {"mean": 290.0, "stddev": 26.0},
+    "10": {"mean": 350.0, "stddev": 28.0},
+    "11": {"mean": 310.0, "stddev": 25.0},
+    "12": {"mean": 85.0, "stddev": 14.0},
+    "13": {"mean": 170.0, "stddev": 20.0},
+    "14": {"mean": 210.0, "stddev": 22.0},
+    "15": {"mean": 240.0, "stddev": 24.0},
+    "16": {"mean": 220.0, "stddev": 22.0},
+    "17": {"mean": 140.0, "stddev": 18.0},
+}
+
+
+def _floor_15m(dt: datetime) -> datetime:
+    return dt.replace(minute=(dt.minute // 15) * 15, second=0, microsecond=0)
+
+
+def _parse_iso(ts: str | datetime) -> datetime:
+    if isinstance(ts, datetime):
+        return ts.astimezone(timezone.utc) if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
+    parsed = datetime.fromisoformat(str(ts).strip().replace("Z", "+00:00"))
+    return parsed.astimezone(timezone.utc) if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def _fmt_utc(dt: datetime) -> str:
+    return _parse_iso(dt).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+class PipelineRuntime:
+    """Thread-safe local/staging runtime for the decoupled 3-stage pipeline."""
+
+    def __init__(self, db_path: str | Path | None = None, *, auto_seed: bool = True):
+        default_dir = Path(__file__).resolve().parent.parent / "local_runtime"
+        self.db_path = Path(db_path or os.getenv("SCC_LOCAL_DB_PATH", str(default_dir / "scc_runtime.sqlite3")))
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._ml_engine = SCCAnomalyInferenceEngine()
+        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA journal_mode=WAL;")
+        self._conn.execute("PRAGMA foreign_keys=ON;")
+        self._init_schema()
+        if auto_seed and self._is_empty():
+            self.seed_realistic_history()
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    def _init_schema(self) -> None:
+        with self._lock:
+            self._conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS calls_stream (
+                    call_id      INTEGER PRIMARY KEY,
+                    start_time   TEXT NOT NULL,
+                    end_time     TEXT NOT NULL,
+                    duration     INTEGER NOT NULL CHECK (duration >= 0),
+                    result_code  TEXT NOT NULL,
+                    carrier      TEXT NOT NULL,
+                    employee_id  INTEGER NOT NULL,
+                    campaign_id  INTEGER,
+                    customer_id  INTEGER,
+                    ingested_at  TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_calls_start ON calls_stream (start_time);
+                CREATE INDEX IF NOT EXISTS idx_calls_carrier ON calls_stream (carrier, start_time);
+
+                CREATE TABLE IF NOT EXISTS call_timeseries (
+                    bucket_time        TEXT PRIMARY KEY,
+                    calls_total        INTEGER NOT NULL DEFAULT 0,
+                    calls_answered     INTEGER NOT NULL DEFAULT 0,
+                    calls_connected    INTEGER NOT NULL DEFAULT 0,
+                    calls_failed       INTEGER NOT NULL DEFAULT 0,
+                    business_failures  INTEGER NOT NULL DEFAULT 0,
+                    failed_carrier     TEXT NOT NULL DEFAULT '-',
+                    specific_error     TEXT NOT NULL DEFAULT '-',
+                    avg_duration       REAL NOT NULL DEFAULT 0.0,
+                    n_employees        INTEGER NOT NULL DEFAULT 0,
+                    is_imputed         INTEGER NOT NULL DEFAULT 0,
+                    updated_at         TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS call_timeseries_error_detail (
+                    bucket_time  TEXT NOT NULL,
+                    carrier      TEXT NOT NULL,
+                    error_code   TEXT NOT NULL,
+                    calls_failed INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (bucket_time, carrier, error_code)
+                );
+
+                CREATE TABLE IF NOT EXISTS detection_incidents (
+                    incident_id    INTEGER PRIMARY KEY AUTOINCREMENT,
+                    incident_key   TEXT NOT NULL UNIQUE,
+                    bucket_time    TEXT NOT NULL,
+                    severity       TEXT NOT NULL CHECK (severity IN ('P1', 'P2', 'ML_RISK')),
+                    detector_name  TEXT NOT NULL,
+                    entity_type    TEXT NOT NULL,
+                    entity_id      TEXT NOT NULL,
+                    error_code     TEXT,
+                    calls_total    INTEGER NOT NULL,
+                    calls_failed   INTEGER NOT NULL,
+                    error_rate     REAL NOT NULL,
+                    avg_duration   REAL NOT NULL,
+                    anomaly_score  REAL,
+                    top_reason     TEXT NOT NULL,
+                    review_label   TEXT NOT NULL DEFAULT 'UNREVIEWED'
+                        CHECK (review_label IN ('UNREVIEWED', 'CONFIRMED', 'FALSE_POSITIVE', 'INCONCLUSIVE')),
+                    created_at     TEXT NOT NULL,
+                    updated_at     TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_incidents_bucket ON detection_incidents (bucket_time DESC);
+
+                CREATE TABLE IF NOT EXISTS detection_reviews (
+                    review_id     INTEGER PRIMARY KEY AUTOINCREMENT,
+                    incident_id   INTEGER NOT NULL REFERENCES detection_incidents(incident_id) ON DELETE CASCADE,
+                    review_label  TEXT NOT NULL CHECK (review_label IN ('CONFIRMED', 'FALSE_POSITIVE', 'INCONCLUSIVE')),
+                    reviewer      TEXT NOT NULL,
+                    rationale     TEXT,
+                    submitted_at  TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS baseline_versions (
+                    version            TEXT PRIMARY KEY,
+                    parent_version     TEXT,
+                    status             TEXT NOT NULL CHECK (status IN ('ACTIVE', 'SHADOW', 'ARCHIVED', 'ROLLED_BACK')),
+                    hour_profiles_json TEXT NOT NULL,
+                    adapted_hours_json TEXT NOT NULL,
+                    evaluation_json    TEXT,
+                    created_at         TEXT NOT NULL,
+                    updated_at         TEXT NOT NULL
+                );
+                """
+            )
+            now_iso = _fmt_utc(datetime.now(timezone.utc))
+            self._conn.execute(
+                """
+                INSERT OR IGNORE INTO baseline_versions
+                    (version, parent_version, status, hour_profiles_json, adapted_hours_json, evaluation_json, created_at, updated_at)
+                VALUES (?, NULL, 'ACTIVE', ?, '[]', NULL, ?, ?)
+                """,
+                ("baseline_v1", json.dumps(DEFAULT_HOUR_PROFILES), now_iso, now_iso),
+            )
+            self._conn.commit()
+
+    def _is_empty(self) -> bool:
+        row = self._conn.execute("SELECT COUNT(*) FROM calls_stream").fetchone()
+        return int(row[0]) == 0
+
+    def _next_call_id(self) -> int:
+        row = self._conn.execute("SELECT COALESCE(MAX(call_id), 100000) + 1 FROM calls_stream").fetchone()
+        return int(row[0])
+
+    # ------------------------------------------------------------------
+    # STAGE 1: Realistic Wall-Clock CDR Generation (Source)
+    # ------------------------------------------------------------------
+    def generate_bucket_cdrs(
+        self,
+        *,
+        bucket_start: datetime,
+        scenario: str = "normal",
+        outage_carrier: str = "VIETTEL",
+        volume_override: int | None = None,
+        seed: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Generate realistic completed CDRs for one 15-min UTC bucket."""
+        rng = random.Random(seed)
+        b_start = _floor_15m(_parse_iso(bucket_start))
+        hour = b_start.hour
+        base_mu = DEFAULT_HOUR_PROFILES.get(str(hour), {"mean": 180.0})["mean"]
+
+        if volume_override is not None:
+            n_calls = max(0, int(volume_override))
+        elif scenario == "sip_503_outage":
+            n_calls = max(80, int(rng.gauss(base_mu, 18)))
+        elif scenario == "stuck_bot":
+            n_calls = max(120, int(rng.gauss(base_mu + 60, 15)))
+        elif scenario == "traffic_drop":
+            n_calls = rng.randint(2, 10)
+        elif scenario == "campaign_shift_h14":
+            n_calls = max(100, int(rng.gauss(380.0, 16.0)))
+        else:
+            n_calls = max(20, int(rng.gauss(base_mu, 14)))
+
+        with self._lock:
+            call_id = self._next_call_id()
+
+        records: list[dict[str, Any]] = []
+        offsets = sorted(rng.randint(1, 880) for _ in range(n_calls))
+        for off in offsets:
+            c_start = b_start + timedelta(seconds=off)
+            if scenario == "sip_503_outage" and rng.random() < 0.38:
+                carrier = outage_carrier
+                result_code = "503_CONGESTION" if rng.random() < 0.75 else "504_GATEWAY_TIMEOUT"
+                duration = rng.randint(1, 3)
+            elif scenario == "stuck_bot":
+                carrier = rng.choices(CARRIERS, weights=[0.50, 0.30, 0.20])[0]
+                if rng.random() < 0.02:
+                    result_code = rng.choice(TECH_ERRORS)
+                    duration = rng.randint(1, 2)
+                else:
+                    result_code = rng.choices(["NO_ANSWER", "BUSY", "ANSWERED"], weights=[0.55, 0.25, 0.20])[0]
+                    duration = rng.randint(1, 4)
+            else:
+                carrier = rng.choices(CARRIERS, weights=[0.52, 0.30, 0.18])[0]
+                if rng.random() < 0.017:
+                    result_code = rng.choice(TECH_ERRORS)
+                    duration = rng.randint(1, 4)
+                else:
+                    result_code = rng.choices(NORMAL_RESULTS, weights=[0.56, 0.22, 0.10, 0.08, 0.04])[0]
+                    duration = rng.randint(35, 190) if result_code in CONNECTED_RESULTS else rng.randint(6, 22)
+
+            c_end = c_start + timedelta(seconds=duration)
+            records.append(
+                {
+                    "call_id": call_id,
+                    "start_time": _fmt_utc(c_start),
+                    "end_time": _fmt_utc(c_end),
+                    "duration": duration,
+                    "result_code": result_code,
+                    "carrier": carrier,
+                    "employee_id": rng.randint(2, 6),
+                    "campaign_id": rng.choices([1, 2, 3], weights=[0.5, 0.3, 0.2])[0],
+                    "customer_id": rng.randint(1, 200),
+                }
+            )
+            call_id += 1
+        return records
+
+    # ------------------------------------------------------------------
+    # STAGE 2: Ingestion, Conflict Guard, Incremental Aggregation & Reconcile
+    # ------------------------------------------------------------------
+    def ingest_and_aggregate(self, records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+        """Validate, persist idempotently, rebuild affected 15m buckets, and detect."""
+        if not records:
+            return {"inserted": 0, "duplicates": 0, "affected_buckets": [], "reconciliation_mismatches": 0, "incidents_detected": 0}
+
+        validated = [validate_cdr(r) for r in records]
+        now_iso = _fmt_utc(datetime.now(timezone.utc))
+        inserted = 0
+        duplicates = 0
+        affected_buckets: set[str] = set()
+
+        with self._lock:
+            ids = [r["call_id"] for r in validated]
+            placeholders = ",".join("?" for _ in ids)
+            existing_rows = self._conn.execute(
+                f"SELECT call_id, start_time, end_time, duration, result_code, carrier, employee_id, campaign_id FROM calls_stream WHERE call_id IN ({placeholders})",
+                ids,
+            ).fetchall()
+            existing = {
+                int(row["call_id"]): (
+                    row["start_time"],
+                    row["end_time"],
+                    int(row["duration"]),
+                    row["result_code"],
+                    row["carrier"],
+                    int(row["employee_id"]),
+                    row["campaign_id"],
+                )
+                for row in existing_rows
+            }
+
+            to_insert = []
+            for r in validated:
+                start_iso = _fmt_utc(_parse_iso(r["start_time"]))
+                end_iso = _fmt_utc(_parse_iso(r["end_time"]))
+                payload = (
+                    start_iso,
+                    end_iso,
+                    int(r["duration"]),
+                    r["result_code"],
+                    r["carrier"],
+                    int(r["employee_id"]),
+                    r.get("campaign_id"),
+                )
+                if r["call_id"] in existing:
+                    if existing[r["call_id"]] != payload:
+                        raise ValueError(f"Conflicting payload for existing call_id={r['call_id']}")
+                    duplicates += 1
+                    continue
+                to_insert.append(
+                    (
+                        r["call_id"],
+                        start_iso,
+                        end_iso,
+                        int(r["duration"]),
+                        r["result_code"],
+                        r["carrier"],
+                        int(r["employee_id"]),
+                        r.get("campaign_id"),
+                        int(r["customer_id"]) if r.get("customer_id") is not None else None,
+                        now_iso,
+                    )
+                )
+                affected_buckets.add(_fmt_utc(_floor_15m(_parse_iso(start_iso))))
+
+            if to_insert:
+                self._conn.executemany(
+                    """
+                    INSERT INTO calls_stream
+                        (call_id, start_time, end_time, duration, result_code, carrier, employee_id, campaign_id, customer_id, ingested_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    to_insert,
+                )
+                inserted = len(to_insert)
+
+            sorted_buckets = sorted(affected_buckets)
+            self._rebuild_buckets(sorted_buckets, now_iso)
+            incidents_detected = self._detect_for_buckets(sorted_buckets, now_iso)
+            self._conn.commit()
+            reconcile = self.reconcile_raw_vs_aggregate()
+
+        return {
+            "inserted": inserted,
+            "duplicates": duplicates,
+            "affected_buckets": sorted_buckets,
+            "reconciliation_mismatches": reconcile["mismatch_count"],
+            "incidents_detected": incidents_detected,
+        }
+
+    def _rebuild_buckets(self, bucket_isos: list[str], now_iso: str) -> None:
+        for bucket_iso in bucket_isos:
+            b_start = _parse_iso(bucket_iso)
+            b_end_iso = _fmt_utc(b_start + timedelta(minutes=15))
+            rows = self._conn.execute(
+                """
+                SELECT duration, result_code, carrier, employee_id
+                FROM calls_stream
+                WHERE start_time >= ? AND start_time < ?
+                """,
+                (bucket_iso, b_end_iso),
+            ).fetchall()
+
+            total = len(rows)
+            answered = sum(1 for r in rows if r["result_code"] == "ANSWERED")
+            connected = sum(1 for r in rows if r["result_code"] in CONNECTED_RESULTS)
+            tech_rows = [r for r in rows if r["result_code"] in TECHNICAL_FAILURE_RESULTS]
+            failed = len(tech_rows)
+            biz_failed = sum(1 for r in rows if r["result_code"] in BUSINESS_FAILURE_RESULTS)
+            avg_dur = round(sum(float(r["duration"]) for r in rows) / total, 2) if total else 0.0
+            n_emp = len({int(r["employee_id"]) for r in rows if r["employee_id"] is not None})
+
+            if tech_rows:
+                top_carrier = Counter(r["carrier"] for r in tech_rows).most_common(1)[0][0]
+                top_error = Counter(r["result_code"] for r in tech_rows).most_common(1)[0][0]
+            else:
+                top_carrier, top_error = "-", "-"
+
+            self._conn.execute(
+                """
+                INSERT INTO call_timeseries
+                    (bucket_time, calls_total, calls_answered, calls_connected, calls_failed,
+                     business_failures, failed_carrier, specific_error, avg_duration, n_employees, is_imputed, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(bucket_time) DO UPDATE SET
+                    calls_total=excluded.calls_total,
+                    calls_answered=excluded.calls_answered,
+                    calls_connected=excluded.calls_connected,
+                    calls_failed=excluded.calls_failed,
+                    business_failures=excluded.business_failures,
+                    failed_carrier=excluded.failed_carrier,
+                    specific_error=excluded.specific_error,
+                    avg_duration=excluded.avg_duration,
+                    n_employees=excluded.n_employees,
+                    is_imputed=excluded.is_imputed,
+                    updated_at=excluded.updated_at
+                """,
+                (bucket_iso, total, answered, connected, failed, biz_failed, top_carrier, top_error, avg_dur, n_emp, int(total == 0), now_iso),
+            )
+
+            self._conn.execute("DELETE FROM call_timeseries_error_detail WHERE bucket_time = ?", (bucket_iso,))
+            detail_counts = Counter((r["carrier"], r["result_code"]) for r in tech_rows)
+            if detail_counts:
+                self._conn.executemany(
+                    "INSERT INTO call_timeseries_error_detail (bucket_time, carrier, error_code, calls_failed) VALUES (?, ?, ?, ?)",
+                    [(bucket_iso, c, e, cnt) for (c, e), cnt in detail_counts.items()],
+                )
+
+    # ------------------------------------------------------------------
+    # STAGE 3: Tier-1 Statistical + Tier-2 ML Risk Detection
+    # ------------------------------------------------------------------
+    def _active_hour_profiles(self) -> tuple[str, dict[str, dict[str, float]]]:
+        row = self._conn.execute(
+            "SELECT version, hour_profiles_json FROM baseline_versions WHERE status = 'ACTIVE' ORDER BY updated_at DESC LIMIT 1"
+        ).fetchone()
+        if not row:
+            return "baseline_v1", dict(DEFAULT_HOUR_PROFILES)
+        return str(row["version"]), json.loads(row["hour_profiles_json"])
+
+    def _detect_for_buckets(self, bucket_isos: list[str], now_iso: str) -> int:
+        if not bucket_isos:
+            return 0
+        version, profiles = self._active_hour_profiles()
+        created = 0
+        for bucket_iso in bucket_isos:
+            row = self._conn.execute("SELECT * FROM call_timeseries WHERE bucket_time = ?", (bucket_iso,)).fetchone()
+            if not row:
+                continue
+            dt = _parse_iso(bucket_iso)
+            hour = dt.hour
+            dow = dt.weekday()
+            calls_total = int(row["calls_total"])
+            calls_failed = int(row["calls_failed"])
+            calls_connected = int(row["calls_connected"])
+            avg_duration = float(row["avg_duration"])
+            error_rate = calls_failed / calls_total if calls_total > 0 else 0.0
+            conn_rate = calls_connected / calls_total if calls_total > 0 else 0.0
+            failed_carrier = str(row["failed_carrier"])
+            specific_error = str(row["specific_error"])
+
+            prof = profiles.get(str(hour), {"mean": 180.0, "stddev": 25.0})
+            mu = float(prof["mean"])
+            sd = max(float(prof["stddev"]), 10.0)
+            z_vol = (calls_total - mu) / sd
+            dyn_thresh = compute_dynamic_error_threshold(calls_total)
+
+            candidates: list[dict[str, Any]] = []
+            # Tier 1: P1.4 Statistical rules
+            if calls_total <= 15 and mu >= 50.0 and dow < 5 and 8 <= hour <= 17:
+                candidates.append({
+                    "key": f"P1_DROP|{bucket_iso}",
+                    "severity": "P1",
+                    "detector": f"P1_4_STATISTICAL:{version}",
+                    "entity_type": "SYSTEM",
+                    "entity_id": "PBX_OUTBOUND",
+                    "error_code": "DROP_TRAFFIC",
+                    "score": round(z_vol, 3),
+                    "reason": f"Sập lưu lượng PBX: chỉ {calls_total} cuộc/15p so với kỳ vọng {mu:.0f} cuộc ở khung {hour:02d}h.",
+                })
+            if calls_total >= 40 and calls_failed >= 10 and error_rate >= dyn_thresh:
+                candidates.append({
+                    "key": f"P1_SIP|{bucket_iso}|{failed_carrier}|{specific_error}",
+                    "severity": "P1",
+                    "detector": f"P1_4_STATISTICAL:{version}",
+                    "entity_type": "CARRIER",
+                    "entity_id": failed_carrier,
+                    "error_code": specific_error,
+                    "score": round(error_rate, 4),
+                    "reason": f"Lỗi hạ tầng SIP {specific_error} trên {failed_carrier}: {calls_failed}/{calls_total} cuộc ({error_rate*100:.1f}% >= ngưỡng Wilson {dyn_thresh*100:.1f}%).",
+                })
+            if z_vol >= 2.5 and calls_total >= mu + 60:
+                candidates.append({
+                    "key": f"P2_SURGE|{bucket_iso}",
+                    "severity": "P2",
+                    "detector": f"P1_4_STATISTICAL:{version}",
+                    "entity_type": "SYSTEM",
+                    "entity_id": f"HOUR_{hour:02d}",
+                    "error_code": "TRAFFIC_SPIKE",
+                    "score": round(z_vol, 3),
+                    "reason": f"Đột biến tải khung {hour:02d}h: {calls_total} cuộc (kỳ vọng {mu:.0f} ± {sd:.0f}, Z={z_vol:.1f}).",
+                })
+
+            # Tier 2: ML / Call-Outcome Quality Risk (catches stuck bot / ASR collapse even when SIP error is low!)
+            ml_res = self._ml_engine.predict_bucket(
+                calls_total=calls_total,
+                calls_failed=calls_failed,
+                avg_duration=avg_duration,
+                hour=hour,
+                dayofweek=dow,
+                failed_carrier=failed_carrier,
+                specific_error=specific_error,
+            )
+            is_stuck_bot = calls_total >= 50 and (avg_duration <= 6.0 or conn_rate <= 0.35) and error_rate < dyn_thresh
+            if is_stuck_bot or (ml_res["is_anomaly"] and not candidates and ml_res["anomaly_score"] <= -0.10):
+                reason = (
+                    f"Nghi vấn kẹt auto-dialer / tệp số kém: thời lượng TB chỉ {avg_duration:.1f}s, "
+                    f"tỷ lệ kết nối {conn_rate*100:.1f}% dù lỗi SIP chỉ {error_rate*100:.1f}% (IF score={ml_res['anomaly_score']})."
+                    if is_stuck_bot
+                    else f"{ml_res['top_reason']} (Isolation Forest score={ml_res['anomaly_score']})."
+                )
+                candidates.append({
+                    "key": f"ML_RISK|{bucket_iso}",
+                    "severity": "ML_RISK",
+                    "detector": "ML_ISOLATION_FOREST_V2",
+                    "entity_type": "SYSTEM",
+                    "entity_id": f"HOUR_{hour:02d}",
+                    "error_code": "QUALITY_DEGRADATION" if is_stuck_bot else "MULTIVARIATE_ANOMALY",
+                    "score": float(ml_res["anomaly_score"]),
+                    "reason": reason,
+                })
+
+            for cand in candidates:
+                cur = self._conn.execute(
+                    """
+                    INSERT OR IGNORE INTO detection_incidents
+                        (incident_key, bucket_time, severity, detector_name, entity_type, entity_id,
+                         error_code, calls_total, calls_failed, error_rate, avg_duration, anomaly_score,
+                         top_reason, review_label, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'UNREVIEWED', ?, ?)
+                    """,
+                    (
+                        cand["key"],
+                        bucket_iso,
+                        cand["severity"],
+                        cand["detector"],
+                        cand["entity_type"],
+                        cand["entity_id"],
+                        cand["error_code"],
+                        calls_total,
+                        calls_failed,
+                        round(error_rate, 6),
+                        avg_duration,
+                        cand["score"],
+                        cand["reason"],
+                        now_iso,
+                        now_iso,
+                    ),
+                )
+                if cur.rowcount > 0:
+                    created += 1
+        return created
+
+    # ------------------------------------------------------------------
+    # Initial Realistic Local Seed (Wall-Clock relative to now)
+    # ------------------------------------------------------------------
+    def seed_realistic_history(self, *, days: int = 10, seed: int = 20261227) -> dict[str, Any]:
+        """Populate 10 recent workdays of wall-clock CDRs through the exact same pipeline."""
+        now = datetime.now(timezone.utc)
+        # Collect last `days` workdays ending today (or latest weekday)
+        workdays: list[datetime] = []
+        cursor = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        while len(workdays) < days:
+            if cursor.weekday() < 5:
+                workdays.append(cursor)
+            cursor -= timedelta(days=1)
+        workdays.reverse()
+
+        all_records: list[dict[str, Any]] = []
+        base_id = 100001
+        rng = random.Random(seed)
+        hours = (8, 9, 10, 11, 12, 13, 14, 15, 16, 17)
+
+        for d_idx, day in enumerate(workdays):
+            for hour in hours:
+                # 1 bucket per hour for older days to keep local startup fast (<1s),
+                # and full 4 buckets/hour on the latest 2 days for rich 24h/48h charts!
+                quarters = (0, 15, 30, 45) if d_idx >= days - 2 else (0, 30)
+                for q in quarters:
+                    bt = day.replace(hour=hour, minute=q)
+                    if bt >= now:
+                        continue
+                    scenario = "normal"
+                    if d_idx == days - 2 and hour == 10 and q == 15:
+                        scenario = "sip_503_outage"
+                    elif d_idx == days - 1 and hour == 12 and q == 0:
+                        scenario = "stuck_bot"
+                    elif d_idx >= days - 5 and hour == 14:
+                        scenario = "campaign_shift_h14"
+
+                    # Scale volume cleanly so seeding stays crisp (~15k calls total) while keeping realistic proportions
+                    base_mu = DEFAULT_HOUR_PROFILES[str(hour)]["mean"]
+                    if scenario == "campaign_shift_h14":
+                        vol = max(80, int(rng.gauss(380, 14)))
+                    elif scenario == "sip_503_outage":
+                        vol = max(80, int(rng.gauss(base_mu, 14)))
+                    elif scenario == "stuck_bot":
+                        vol = max(90, int(rng.gauss(140, 10)))
+                    else:
+                        vol = max(30, int(rng.gauss(base_mu, 14)))
+
+                    # Keep older non-recent days compactly sampled only for hours we don't drift-test
+                    if d_idx < days - 5 and hour not in (10, 12, 14, 15):
+                        continue
+
+                    batch = self.generate_bucket_cdrs(
+                        bucket_start=bt,
+                        scenario=scenario,
+                        outage_carrier="VIETTEL",
+                        volume_override=vol,
+                        seed=seed + d_idx * 100 + hour * 10 + q,
+                    )
+                    for rec in batch:
+                        rec["call_id"] = base_id
+                        base_id += 1
+                    all_records.extend(batch)
+
+        return self.ingest_and_aggregate(all_records)
+
+    # ------------------------------------------------------------------
+    # Reconciliation & Read-Only Queries
+    # ------------------------------------------------------------------
+    def _range_bounds(self, range_key: str = "24h") -> tuple[str, str]:
+        with self._lock:
+            row = self._conn.execute("SELECT MAX(start_time) FROM calls_stream").fetchone()
+        latest = _parse_iso(row[0]) if row and row[0] else datetime.now(timezone.utc)
+        end = latest + timedelta(seconds=1)
+        if range_key == "24h":
+            start = end - timedelta(hours=24)
+        elif range_key == "7d":
+            start = end - timedelta(days=7)
+        else:
+            start = datetime(2020, 1, 1, tzinfo=timezone.utc)
+        return _fmt_utc(start), _fmt_utc(end)
+
+    def health(self) -> dict[str, Any]:
+        with self._lock:
+            calls_cnt = int(self._conn.execute("SELECT COUNT(*) FROM calls_stream").fetchone()[0])
+            ts_cnt = int(self._conn.execute("SELECT COUNT(*) FROM call_timeseries").fetchone()[0])
+            inc_cnt = int(self._conn.execute("SELECT COUNT(*) FROM detection_incidents").fetchone()[0])
+            active_ver, _ = self._active_hour_profiles()
+            reconcile = self.reconcile_raw_vs_aggregate()
+        return {
+            "service": "scc-outbound-fastapi-v2",
+            "status": "healthy",
+            "os": f"{platform.system()} {platform.release()}",
+            "storage_backend": "sqlite_local_wal",
+            "database_path": str(self.db_path),
+            "ml_inference_ready": self._ml_engine.is_ready,
+            "active_baseline_version": active_ver,
+            "counts": {
+                "calls_stream": calls_cnt,
+                "call_timeseries": ts_cnt,
+                "detection_incidents": inc_cnt,
+            },
+            "reconciliation": reconcile,
+        }
+
+    def reconcile_raw_vs_aggregate(self) -> dict[str, Any]:
+        """Full bidirectional check (mirrors FULL OUTER JOIN) between raw and 15m mart."""
+        with self._lock:
+            raw_rows = self._conn.execute("SELECT start_time, result_code FROM calls_stream").fetchall()
+            agg_rows = self._conn.execute(
+                "SELECT bucket_time, calls_total, calls_failed FROM call_timeseries WHERE is_imputed = 0"
+            ).fetchall()
+
+        raw_map: dict[str, list[int]] = defaultdict(lambda: [0, 0])
+        for r in raw_rows:
+            b = _fmt_utc(_floor_15m(_parse_iso(r["start_time"])))
+            raw_map[b][0] += 1
+            if r["result_code"] in TECHNICAL_FAILURE_RESULTS:
+                raw_map[b][1] += 1
+
+        agg_map = {str(r["bucket_time"]): [int(r["calls_total"]), int(r["calls_failed"])] for r in agg_rows}
+        mismatches = []
+        for b in sorted(set(raw_map) | set(agg_map)):
+            if raw_map.get(b) != agg_map.get(b):
+                mismatches.append({"bucket_time": b, "raw": raw_map.get(b), "agg": agg_map.get(b)})
+        return {
+            "status": "MATCH" if not mismatches else "MISMATCH",
+            "raw_buckets": len(raw_map),
+            "agg_buckets": len(agg_map),
+            "mismatch_count": len(mismatches),
+            "sample_mismatches": mismatches[:10],
+        }
+
+    def summary(self, range_key: str = "24h") -> dict[str, Any]:
+        start, end = self._range_bounds(range_key)
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT COUNT(*) AS calls_total,
+                       SUM(CASE WHEN result_code = 'ANSWERED' THEN 1 ELSE 0 END) AS calls_answered,
+                       SUM(CASE WHEN result_code IN ('ANSWERED','CALLBACK_REQUESTED','NOT_INTERESTED') THEN 1 ELSE 0 END) AS calls_connected,
+                       SUM(CASE WHEN result_code IN ('503_CONGESTION','500_SERVER_ERROR','504_GATEWAY_TIMEOUT','429_TOO_MANY_REQUESTS','408_REQUEST_TIMEOUT') THEN 1 ELSE 0 END) AS technical_failures,
+                       ROUND(AVG(duration), 2) AS avg_duration,
+                       MAX(start_time) AS latest_event_time
+                FROM calls_stream
+                WHERE start_time >= ? AND start_time < ?
+                """,
+                (start, end),
+            ).fetchone()
+            agg_row = self._conn.execute(
+                "SELECT MAX(bucket_time) AS latest_aggregate_time, COUNT(*) AS buckets FROM call_timeseries WHERE bucket_time >= ? AND bucket_time < ?",
+                (start, end),
+            ).fetchone()
+            inc_rows = self._conn.execute(
+                """
+                SELECT severity, COUNT(*) AS cnt
+                FROM detection_incidents
+                WHERE bucket_time >= ? AND bucket_time < ? AND review_label != 'FALSE_POSITIVE'
+                GROUP BY severity
+                """,
+                (start, end),
+            ).fetchall()
+            active_ver, _ = self._active_hour_profiles()
+
+        total = int(row["calls_total"] or 0)
+        connected = int(row["calls_connected"] or 0)
+        answered = int(row["calls_answered"] or 0)
+        tech_fail = int(row["technical_failures"] or 0)
+        inc_counts = {str(r["severity"]): int(r["cnt"]) for r in inc_rows}
+        return {
+            "range": {"key": range_key, "start": start, "end": end},
+            "calls_total": total,
+            "calls_answered": answered,
+            "calls_connected": connected,
+            "technical_failures": tech_fail,
+            "asr_pct": round(100.0 * answered / total, 2) if total else 0.0,
+            "connection_rate_pct": round(100.0 * connected / total, 2) if total else 0.0,
+            "failure_rate_pct": round(100.0 * tech_fail / total, 2) if total else 0.0,
+            "avg_duration": float(row["avg_duration"] or 0.0),
+            "latest_event_time": row["latest_event_time"],
+            "latest_aggregate_time": agg_row["latest_aggregate_time"],
+            "buckets": int(agg_row["buckets"] or 0),
+            "incidents": {
+                "P1": inc_counts.get("P1", 0),
+                "P2": inc_counts.get("P2", 0),
+                "ML_RISK": inc_counts.get("ML_RISK", 0),
+            },
+            "active_baseline_version": active_ver,
+        }
+
+    def timeseries(self, range_key: str = "24h") -> list[dict[str, Any]]:
+        start, end = self._range_bounds(range_key)
+        with self._lock:
+            _, profiles = self._active_hour_profiles()
+            rows = self._conn.execute(
+                """
+                SELECT bucket_time, calls_total, calls_answered, calls_connected, calls_failed,
+                       business_failures, failed_carrier, specific_error, avg_duration, n_employees, is_imputed
+                FROM call_timeseries
+                WHERE bucket_time >= ? AND bucket_time < ?
+                ORDER BY bucket_time ASC
+                """,
+                (start, end),
+            ).fetchall()
+            inc_rows = self._conn.execute(
+                """
+                SELECT bucket_time, severity, review_label
+                FROM detection_incidents
+                WHERE bucket_time >= ? AND bucket_time < ?
+                """,
+                (start, end),
+            ).fetchall()
+
+        inc_by_bucket: dict[str, list[str]] = defaultdict(list)
+        for r in inc_rows:
+            if r["review_label"] != "FALSE_POSITIVE":
+                inc_by_bucket[str(r["bucket_time"])].append(str(r["severity"]))
+
+        out = []
+        for r in rows:
+            bt = str(r["bucket_time"])
+            hour = _parse_iso(bt).hour
+            prof = profiles.get(str(hour), {"mean": 180.0, "stddev": 25.0})
+            total = int(r["calls_total"])
+            failed = int(r["calls_failed"])
+            out.append({
+                "bucket_time": bt,
+                "hour": hour,
+                "calls_total": total,
+                "calls_answered": int(r["calls_answered"]),
+                "calls_connected": int(r["calls_connected"]),
+                "calls_failed": failed,
+                "failure_rate_pct": round(100.0 * failed / total, 2) if total else 0.0,
+                "avg_duration": float(r["avg_duration"]),
+                "failed_carrier": r["failed_carrier"],
+                "specific_error": r["specific_error"],
+                "is_imputed": bool(r["is_imputed"]),
+                "baseline_mean": float(prof["mean"]),
+                "baseline_upper": round(float(prof["mean"]) + 2.5 * max(float(prof["stddev"]), 10.0), 1),
+                "severities": sorted(set(inc_by_bucket.get(bt, []))),
+            })
+        return out
+
+    def carriers(self, range_key: str = "24h", carrier: str | None = None) -> list[dict[str, Any]]:
+        start, end = self._range_bounds(range_key)
+        clauses = ["start_time >= ?", "start_time < ?"]
+        args: list[Any] = [start, end]
+        if carrier and carrier != "All":
+            clauses.append("carrier = ?")
+            args.append(carrier)
+        with self._lock:
+            rows = self._conn.execute(
+                f"""
+                SELECT carrier,
+                       COUNT(*) AS calls_total,
+                       SUM(CASE WHEN result_code = 'ANSWERED' THEN 1 ELSE 0 END) AS calls_answered,
+                       SUM(CASE WHEN result_code IN ('ANSWERED','CALLBACK_REQUESTED','NOT_INTERESTED') THEN 1 ELSE 0 END) AS calls_connected,
+                       SUM(CASE WHEN result_code IN ('503_CONGESTION','500_SERVER_ERROR','504_GATEWAY_TIMEOUT','429_TOO_MANY_REQUESTS','408_REQUEST_TIMEOUT') THEN 1 ELSE 0 END) AS technical_failures,
+                       ROUND(AVG(duration), 2) AS avg_duration
+                FROM calls_stream
+                WHERE {' AND '.join(clauses)}
+                GROUP BY carrier
+                ORDER BY calls_total DESC
+                """,
+                args,
+            ).fetchall()
+        out = []
+        for r in rows:
+            total = int(r["calls_total"])
+            ans = int(r["calls_answered"])
+            conn = int(r["calls_connected"])
+            fail = int(r["technical_failures"])
+            out.append({
+                "carrier": r["carrier"],
+                "calls_total": total,
+                "calls_answered": ans,
+                "calls_connected": conn,
+                "technical_failures": fail,
+                "asr_pct": round(100.0 * ans / total, 2) if total else 0.0,
+                "connection_rate_pct": round(100.0 * conn / total, 2) if total else 0.0,
+                "failure_rate": round(100.0 * fail / total, 2) if total else 0.0,
+                "avg_duration": float(r["avg_duration"] or 0.0),
+            })
+        return out
+
+    def errors(self, range_key: str = "24h", carrier: str | None = None, error_code: str | None = None) -> list[dict[str, Any]]:
+        start, end = self._range_bounds(range_key)
+        clauses = ["bucket_time >= ?", "bucket_time < ?"]
+        args: list[Any] = [start, end]
+        if carrier and carrier != "All":
+            clauses.append("carrier = ?")
+            args.append(carrier)
+        if error_code and error_code != "All":
+            clauses.append("error_code = ?")
+            args.append(error_code)
+        with self._lock:
+            rows = self._conn.execute(
+                f"""
+                SELECT error_code, carrier, SUM(calls_failed) AS calls_failed, COUNT(DISTINCT bucket_time) AS affected_buckets
+                FROM call_timeseries_error_detail
+                WHERE {' AND '.join(clauses)}
+                GROUP BY error_code, carrier
+                ORDER BY calls_failed DESC
+                LIMIT 100
+                """,
+                args,
+            ).fetchall()
+        return [
+            {
+                "error_code": r["error_code"],
+                "carrier": r["carrier"],
+                "calls_failed": int(r["calls_failed"]),
+                "affected_buckets": int(r["affected_buckets"]),
+            }
+            for r in rows
+        ]
+
+    def duration_golden_hour(self, range_key: str = "7d") -> dict[str, Any]:
+        start, end = self._range_bounds(range_key)
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT call_id, start_time, end_time, duration, result_code, carrier
+                FROM calls_stream
+                WHERE start_time >= ? AND start_time < ?
+                """,
+                (start, end),
+            ).fetchall()
+        records = [dict(r) for r in rows]
+        summary = duration_summary(records)
+        global_hourly = hourly_metrics(records, dimension="GLOBAL").get("GLOBAL", {})
+        top = golden_hours(records, top_n=3)
+
+        buckets = {"0s": 0, "1-10s": 0, "11-30s": 0, "31-60s": 0, "61-180s": 0, "181s+": 0}
+        for sec, cnt in summary.get("distribution_seconds", {}).items():
+            s = int(sec)
+            if s == 0:
+                buckets["0s"] += cnt
+            elif s <= 10:
+                buckets["1-10s"] += cnt
+            elif s <= 30:
+                buckets["11-30s"] += cnt
+            elif s <= 60:
+                buckets["31-60s"] += cnt
+            elif s <= 180:
+                buckets["61-180s"] += cnt
+            else:
+                buckets["181s+"] += cnt
+
+        quality = summary.get("quality", {})
+        return {
+            "records": summary["records"],
+            "global": {
+                "duration": {
+                    "valid": quality.get("VALID_DURATION", 0),
+                    "missing": quality.get("MISSING_DURATION", 0),
+                    "invalid": quality.get("INVALID_DURATION", 0),
+                    "min": summary["min_seconds"],
+                    "max": summary["max_seconds"],
+                    "mean": summary["mean_seconds"],
+                    "median": summary["median_seconds"],
+                },
+                "distribution": buckets,
+            },
+            "hourly": {
+                hour: {
+                    "calls_total": stats["calls_total"],
+                    "technical_failures": stats["technical_failures"],
+                    "technical_failure_rate": stats["failure_rate"],
+                }
+                for hour, stats in global_hourly.items()
+            },
+            "golden_hour": {
+                "top_hours": [item["hour"] for item in top],
+                "method": "data_driven_top_observed_volume",
+                "hours": [
+                    {
+                        "hour": item["hour"],
+                        "calls_total": item["calls_total"],
+                        "technical_failure_rate": item["failure_rate"],
+                    }
+                    for item in top
+                ],
+            },
+        }
+
+    # ------------------------------------------------------------------
+    # Incidents & NOC Review (Ground Truth Feedback Loop)
+    # ------------------------------------------------------------------
+    def list_incidents(self, *, severity: str | None = None, review_label: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
+        clauses = []
+        args: list[Any] = []
+        if severity and severity != "All":
+            clauses.append("severity = ?")
+            args.append(severity)
+        if review_label and review_label != "All":
+            clauses.append("review_label = ?")
+            args.append(review_label)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        args.append(min(max(int(limit), 1), 500))
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT * FROM detection_incidents {where} ORDER BY bucket_time DESC, incident_id DESC LIMIT ?",
+                args,
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def submit_incident_review(
+        self,
+        incident_id: int,
+        *,
+        review_label: str,
+        reviewer: str = "noc_operator",
+        rationale: str = "",
+    ) -> dict[str, Any]:
+        if review_label not in {"CONFIRMED", "FALSE_POSITIVE", "INCONCLUSIVE"}:
+            raise ValueError(f"Unsupported review_label={review_label}")
+        now_iso = _fmt_utc(datetime.now(timezone.utc))
+        with self._lock:
+            exists = self._conn.execute(
+                "SELECT incident_id FROM detection_incidents WHERE incident_id = ?", (incident_id,)
+            ).fetchone()
+            if not exists:
+                raise KeyError(f"Incident {incident_id} not found")
+            self._conn.execute(
+                "INSERT INTO detection_reviews (incident_id, review_label, reviewer, rationale, submitted_at) VALUES (?, ?, ?, ?, ?)",
+                (incident_id, review_label, reviewer, rationale, now_iso),
+            )
+            self._conn.execute(
+                "UPDATE detection_incidents SET review_label = ?, updated_at = ? WHERE incident_id = ?",
+                (review_label, now_iso, incident_id),
+            )
+            self._conn.commit()
+            updated = dict(
+                self._conn.execute("SELECT * FROM detection_incidents WHERE incident_id = ?", (incident_id,)).fetchone()
+            )
+        return updated
+
+    # ------------------------------------------------------------------
+    # Time-Slot ADWIN + Health-Guarded Learning Controller Governance
+    # ------------------------------------------------------------------
+    def adaptation_governance(self) -> dict[str, Any]:
+        """Compute live ADWIN per-hour drift, Learning Controller decisions, and shadow candidate."""
+        with self._lock:
+            active_ver, active_profiles = self._active_hour_profiles()
+            ts_rows = self._conn.execute(
+                """
+                SELECT bucket_time, calls_total, calls_connected, calls_failed, avg_duration
+                FROM call_timeseries
+                WHERE is_imputed = 0
+                ORDER BY bucket_time ASC
+                """
+            ).fetchall()
+            confirmed_buckets = {
+                str(r["bucket_time"])
+                for r in self._conn.execute(
+                    "SELECT bucket_time FROM detection_incidents WHERE review_label = 'CONFIRMED'"
+                ).fetchall()
+            }
+            fp_by_hour: dict[int, int] = defaultdict(int)
+            conf_by_hour: dict[int, int] = defaultdict(int)
+            for r in self._conn.execute(
+                "SELECT bucket_time, review_label FROM detection_incidents WHERE review_label IN ('CONFIRMED','FALSE_POSITIVE')"
+            ).fetchall():
+                h = _parse_iso(r["bucket_time"]).hour
+                if r["review_label"] == "FALSE_POSITIVE":
+                    fp_by_hour[h] += 1
+                else:
+                    conf_by_hour[h] += 1
+
+            versions = [
+                {
+                    "version": r["version"],
+                    "parent_version": r["parent_version"],
+                    "status": r["status"],
+                    "adapted_hours": json.loads(r["adapted_hours_json"]),
+                    "updated_at": r["updated_at"],
+                }
+                for r in self._conn.execute("SELECT * FROM baseline_versions ORDER BY created_at DESC").fetchall()
+            ]
+
+        stream_rows = []
+        for r in ts_rows:
+            bt = str(r["bucket_time"])
+            total = int(r["calls_total"])
+            if total <= 0:
+                continue
+            dt = _parse_iso(bt)
+            stream_rows.append({
+                "bucket_time": bt,
+                "scope": "SYSTEM",
+                "entity_id": "SYSTEM",
+                "hour": dt.hour,
+                "total_calls": float(total),
+                "technical_failure_rate": int(r["calls_failed"]) / total,
+                "connection_rate": int(r["calls_connected"]) / total,
+                "avg_duration_seconds": float(r["avg_duration"]),
+                "confirmed_anomaly": bt in confirmed_buckets,
+                "label_status": "CONFIRMED" if bt in confirmed_buckets else "UNREVIEWED",
+            })
+
+        adwin = TimeConditionedADWIN(delta=0.05, min_subwindow=4)
+        drift_outputs = adwin.evaluate_rows(stream_rows)
+        slot_summary = adwin.slot_summary()
+
+        observed_hours = sorted({r["hour"] for r in stream_rows})
+        controller_decisions: list[dict[str, Any]] = []
+        approved_post_drift: dict[int, list[dict[str, Any]]] = {}
+
+        for hour in observed_hours:
+            slot_drift = [row for row in drift_outputs if row["hour"] == hour]
+            clean_hour_rows = [row for row in stream_rows if row["hour"] == hour and not row["confirmed_anomaly"]]
+            recent_days = sorted({row["bucket_time"][:10] for row in clean_hour_rows})[-5:]
+            post_outcomes = [row for row in clean_hour_rows if row["bucket_time"][:10] in recent_days]
+
+            decision = assess_slot_adaptation(
+                slot_drift,
+                post_outcomes,
+                hour=hour,
+                min_sustained_days=3,
+                noc_false_positive_reviews=fp_by_hour.get(hour, 0),
+                noc_confirmed_anomaly_reviews=conf_by_hour.get(hour, 0),
+            )
+            slot_key = f"SYSTEM:SYSTEM:h{hour:02d}"
+            decision["has_drift"] = bool(slot_summary.get(slot_key, {}).get("has_drift", False))
+            decision["current_mean_calls"] = float(active_profiles.get(str(hour), {}).get("mean", 0.0))
+            decision["recent_mean_calls"] = (
+                round(sum(x["total_calls"] for x in post_outcomes) / len(post_outcomes), 1)
+                if post_outcomes
+                else 0.0
+            )
+            controller_decisions.append(decision)
+            if decision["action"] == "RECOMMEND_REVIEW" and len(post_outcomes) >= 2:
+                approved_post_drift[hour] = post_outcomes
+
+        shadow_candidate_summary = None
+        if approved_post_drift:
+            next_num = len(versions) + 1
+            cand_version = f"baseline_v{next_num}_shadow"
+            cand = build_time_slot_candidate(
+                active_profiles,
+                approved_post_drift,
+                parent_version=active_ver,
+                candidate_version=cand_version,
+            )
+            # Build holdout from the latest 2 days of observed buckets + confirmed/synthetic labels
+            holdout_days = sorted({row["bucket_time"][:10] for row in stream_rows})[-2:]
+            holdout_rows = [
+                {
+                    **row,
+                    "label": bool(
+                        row["confirmed_anomaly"]
+                        or row["technical_failure_rate"] >= 0.20
+                        or (row["total_calls"] >= 50 and row["avg_duration_seconds"] <= 5.0)
+                    ),
+                }
+                for row in stream_rows
+                if row["bucket_time"][:10] in holdout_days
+            ]
+            eval_res = evaluate_time_slot_candidate(
+                cand, active_profiles, holdout_rows, controller_action="RECOMMEND_REVIEW"
+            )
+            now_iso = _fmt_utc(datetime.now(timezone.utc))
+            with self._lock:
+                self._conn.execute(
+                    """
+                    INSERT INTO baseline_versions
+                        (version, parent_version, status, hour_profiles_json, adapted_hours_json, evaluation_json, created_at, updated_at)
+                    VALUES (?, ?, 'SHADOW', ?, ?, ?, ?, ?)
+                    ON CONFLICT(version) DO UPDATE SET
+                        hour_profiles_json=excluded.hour_profiles_json,
+                        adapted_hours_json=excluded.adapted_hours_json,
+                        evaluation_json=excluded.evaluation_json,
+                        updated_at=excluded.updated_at
+                    """,
+                    (
+                        cand.candidate_id,
+                        active_ver,
+                        json.dumps(cand.hour_profiles),
+                        json.dumps(list(cand.adapted_hours)),
+                        json.dumps(eval_res),
+                        now_iso,
+                        now_iso,
+                    ),
+                )
+                self._conn.commit()
+            shadow_candidate_summary = {
+                "candidate_id": cand.candidate_id,
+                "parent_version": active_ver,
+                "adapted_hours": list(cand.adapted_hours),
+                "hour_profiles": {str(h): cand.hour_profiles[str(h)] for h in cand.adapted_hours},
+                "evaluation": eval_res,
+            }
+
+        return {
+            "active_version": active_ver,
+            "active_hour_profiles": active_profiles,
+            "slot_decisions": controller_decisions,
+            "shadow_candidate": shadow_candidate_summary,
+            "versions": versions,
+            "mode": "HUMAN_IN_THE_LOOP_SHADOW",
+        }
+
+    def apply_governance_decision(self, version: str, *, action: str) -> dict[str, Any]:
+        """Explicit admin action: PROMOTE a shadow candidate or ROLLBACK to a prior version."""
+        if action not in {"PROMOTE", "ROLLBACK"}:
+            raise ValueError("action must be PROMOTE or ROLLBACK")
+        now_iso = _fmt_utc(datetime.now(timezone.utc))
+        with self._lock:
+            target = self._conn.execute("SELECT * FROM baseline_versions WHERE version = ?", (version,)).fetchone()
+            if not target:
+                raise KeyError(f"Baseline version {version} not found")
+            if action == "PROMOTE":
+                self._conn.execute(
+                    "UPDATE baseline_versions SET status = 'ARCHIVED', updated_at = ? WHERE status = 'ACTIVE'",
+                    (now_iso,),
+                )
+                self._conn.execute(
+                    "UPDATE baseline_versions SET status = 'ACTIVE', updated_at = ? WHERE version = ?",
+                    (now_iso, version),
+                )
+            else:
+                rollback_to = target["parent_version"] or "baseline_v1"
+                self._conn.execute(
+                    "UPDATE baseline_versions SET status = 'ROLLED_BACK', updated_at = ? WHERE version = ?",
+                    (now_iso, version),
+                )
+                self._conn.execute(
+                    "UPDATE baseline_versions SET status = 'ACTIVE', updated_at = ? WHERE version = ?",
+                    (now_iso, rollback_to),
+                )
+            self._conn.commit()
+            active_ver, _ = self._active_hour_profiles()
+        return {"status": "OK", "action": action, "active_version": active_ver}

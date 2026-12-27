@@ -1,0 +1,114 @@
+from datetime import datetime, timezone
+
+from fastapi.testclient import TestClient
+
+from anomaly_detection_python.pipeline_runtime import PipelineRuntime
+from api.fastapi_app import app, set_runtime
+
+
+def _client(tmp_path):
+    rt = PipelineRuntime(db_path=tmp_path / "test_runtime.sqlite3", auto_seed=True)
+    set_runtime(rt)
+    return TestClient(app), rt
+
+
+def test_fastapi_health_summary_timeseries_and_reconcile(tmp_path):
+    client, rt = _client(tmp_path)
+    try:
+        h = client.get("/api/v1/health")
+        assert h.status_code == 200
+        hdata = h.json()["data"]
+        assert hdata["status"] == "healthy"
+        assert hdata["reconciliation"]["status"] == "MATCH"
+        assert hdata["reconciliation"]["mismatch_count"] == 0
+
+        s = client.get("/api/v1/operations/summary?range=7d")
+        assert s.status_code == 200
+        assert s.json()["data"]["calls_total"] > 0
+
+        ts = client.get("/api/v1/operations/timeseries?range=7d")
+        assert ts.status_code == 200
+        assert len(ts.json()["data"]) > 0
+
+        carriers = client.get("/api/v1/carriers/observations?range=7d")
+        assert carriers.status_code == 200
+        assert {c["carrier"] for c in carriers.json()["data"]}.issubset({"VIETTEL", "VNPT", "MOBIFONE"})
+
+        errs = client.get("/api/v1/errors/breakdown?range=7d")
+        assert errs.status_code == 200
+        assert isinstance(errs.json()["data"], list)
+
+        dur = client.get("/api/v1/analytics/duration-golden-hour?range=7d")
+        assert dur.status_code == 200
+        assert len(dur.json()["data"]["golden_hour"]["top_hours"]) > 0
+    finally:
+        rt.close()
+
+
+def test_fastapi_simulate_review_and_governance_promote_rollback(tmp_path):
+    client, rt = _client(tmp_path)
+    try:
+        # 1. Simulate SIP 503 outage through decoupled 3-stage pipeline
+        sim = client.post("/api/v1/pipeline/simulate", json={"scenario": "sip_503_outage", "outage_carrier": "VNPT", "hour_override": 11})
+        assert sim.status_code == 200
+        sdata = sim.json()["data"]
+        assert sdata["inserted"] > 0
+        assert sdata["reconciliation_mismatches"] == 0
+        assert sdata["incidents_detected"] >= 1
+
+        # 2. Verify incident exists and NOC can review it
+        incs = client.get("/api/v1/incidents?severity=P1").json()["data"]
+        assert len(incs) >= 1
+        target_id = incs[0]["incident_id"]
+        rev = client.post(
+            f"/api/v1/incidents/{target_id}/review",
+            json={"review_label": "CONFIRMED", "reviewer": "noc_tester", "rationale": "Confirmed SIP 503"},
+        )
+        assert rev.status_code == 200
+        assert rev.json()["data"]["review_label"] == "CONFIRMED"
+
+        # 3. Governance endpoint reports per-hour ADWIN/Controller & candidate; test promote + rollback
+        gov = client.get("/api/v1/governance/adaptation").json()["data"]
+        assert gov["active_version"] == "baseline_v1"
+        assert len(gov["slot_decisions"]) > 0
+        if gov["shadow_candidate"]:
+            cand_id = gov["shadow_candidate"]["candidate_id"]
+            prom = client.post(f"/api/v1/governance/adaptation/{cand_id}/decision", json={"action": "PROMOTE"})
+            assert prom.status_code == 200
+            assert prom.json()["data"]["active_version"] == cand_id
+
+            rb = client.post(f"/api/v1/governance/adaptation/{cand_id}/decision", json={"action": "ROLLBACK"})
+            assert rb.status_code == 200
+            assert rb.json()["data"]["active_version"] == "baseline_v1"
+    finally:
+        rt.close()
+
+
+def test_pipeline_runtime_rejects_conflicting_call_id_payload(tmp_path):
+    rt = PipelineRuntime(db_path=tmp_path / "conflict.sqlite3", auto_seed=False)
+    try:
+        rec = {
+            "call_id": 999001,
+            "start_time": "2027-03-01T10:00:00Z",
+            "end_time": "2027-03-01T10:01:00Z",
+            "duration": 60,
+            "result_code": "ANSWERED",
+            "carrier": "VIETTEL",
+            "employee_id": 2,
+            "campaign_id": 1,
+        }
+        first = rt.ingest_and_aggregate([rec])
+        assert first["inserted"] == 1
+        # Exact retry is idempotent
+        retry = rt.ingest_and_aggregate([rec])
+        assert retry["inserted"] == 0 and retry["duplicates"] == 1
+        # Conflicting payload raises ValueError
+        bad = {**rec, "result_code": "503_CONGESTION"}
+        try:
+            rt.ingest_and_aggregate([bad])
+        except ValueError as exc:
+            assert "Conflicting payload" in str(exc)
+        else:
+            raise AssertionError("Expected conflicting payload to raise ValueError")
+    finally:
+        rt.close()

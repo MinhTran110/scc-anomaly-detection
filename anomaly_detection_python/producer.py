@@ -16,7 +16,10 @@ import time
 import json
 import random
 import gc
-import resource
+try:
+    import resource
+except ImportError:  # Windows does not ship POSIX resource module
+    resource = None
 from pathlib import Path
 from datetime import datetime, timedelta
 import numpy as np
@@ -378,7 +381,7 @@ def run_continuous_producer(bucket_delay_seconds: float = 3.5):
             # deliberately explicit because the producer runs for many days.
             del normalized_records, new_records, bucket_calls
             gc.collect()
-            if idx % 4 == 0:
+            if idx % 4 == 0 and resource is not None:
                 rss_mb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
                 print(f"[memory] producer_peak_rss_mb={rss_mb:.1f} bucket={idx + 1}/{total_buckets}")
 

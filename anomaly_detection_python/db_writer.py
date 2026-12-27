@@ -409,7 +409,7 @@ class DBWriter:
                         calls_tuples = [
                             (
                                 _safe_int(r.get("call_id")),
-                                1,
+                                _safe_int(r.get("campaign_id"), default=1) or 1,
                                 valid_custs[_safe_int(r.get("customer_id", 1)) % len(valid_custs)],
                                 _safe_int(r.get("employee_id", 2), default=2),
                                 res_map.get(str(r.get("result_code")), 1),
@@ -551,10 +551,10 @@ class DBWriter:
                     WITH raw AS (
                         SELECT date_trunc('hour', start_time)
                                + floor(extract(minute FROM start_time) / 15) * interval '15 min' bucket_time,
-                               campaign_id, count(*)::integer calls_total
+                               COALESCE(campaign_id, 0) AS campaign_id, count(*)::integer calls_total
                         FROM public.calls_stream
                         WHERE start_time >= %s AND start_time < %s
-                        GROUP BY 1, campaign_id
+                        GROUP BY 1, COALESCE(campaign_id, 0)
                     ), agg AS (
                         SELECT bucket_time, campaign_id, calls_total
                         FROM public.call_timeseries_campaign
@@ -846,21 +846,23 @@ class DBWriter:
                         WHERE start_time >= %s AND start_time < %s
                         GROUP BY 1
                     )
-                    SELECT t.bucket_time, t.calls_total, r.calls_total raw_calls_total,
+                    SELECT COALESCE(t.bucket_time, r.bucket_time) AS bucket_time,
+                           t.calls_total, r.calls_total raw_calls_total,
                            t.calls_connected, r.calls_connected raw_calls_connected,
                            t.calls_failed, r.calls_failed raw_calls_failed,
                            t.n_employees, r.n_employees raw_n_employees,
                            t.avg_duration, r.avg_duration raw_avg_duration
-                    FROM public.call_timeseries t JOIN raw r USING (bucket_time)
-                    WHERE t.bucket_time >= %s AND t.bucket_time < %s
-                      AND (t.calls_total <> r.calls_total
-                        OR t.calls_connected <> r.calls_connected
-                        OR t.calls_failed <> r.calls_failed
-                        OR t.n_employees <> r.n_employees
-                        OR coalesce(t.avg_duration, 0) <> coalesce(r.avg_duration, 0))
-                    ORDER BY t.bucket_time
+                    FROM public.call_timeseries t FULL OUTER JOIN raw r USING (bucket_time)
+                    WHERE ((t.bucket_time >= %s AND t.bucket_time < %s AND t.is_imputed = false)
+                       OR (r.bucket_time >= %s AND r.bucket_time < %s))
+                      AND (t.calls_total IS DISTINCT FROM r.calls_total
+                        OR t.calls_connected IS DISTINCT FROM r.calls_connected
+                        OR t.calls_failed IS DISTINCT FROM r.calls_failed
+                        OR t.n_employees IS DISTINCT FROM r.n_employees
+                        OR coalesce(t.avg_duration, 0) IS DISTINCT FROM coalesce(r.avg_duration, 0))
+                    ORDER BY 1
                 """, (list(CONNECTED_RESULTS), list(TECHNICAL_FAILURE_RESULTS),
-                      start_time, end_time, start_time, end_time))
+                      start_time, end_time, start_time, end_time, start_time, end_time))
                 return cur.fetchall()
         return []
 
