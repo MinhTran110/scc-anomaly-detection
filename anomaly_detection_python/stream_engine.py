@@ -62,7 +62,11 @@ class StreamEngine:
                 self._reconnect()
             if self.use_redis and self.redis_client:
                 try:
-                    self.redis_client.xadd(self.stream_key, serialized)
+                    maxlen = int(os.environ.get("REDIS_STREAM_MAXLEN", "100000"))
+                    try:
+                        self.redis_client.xadd(self.stream_key, serialized, maxlen=maxlen, approximate=True)
+                    except TypeError:
+                        self.redis_client.xadd(self.stream_key, serialized)
                     return True
                 except Exception as exc:
                     logging.warning("Redis XADD failed attempt %s/%s: %s", attempt + 1, self.max_retries, exc)

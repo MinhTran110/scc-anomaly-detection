@@ -64,7 +64,7 @@ def _load_env_file():
                             k, v = line.split("=", 1)
                             k = k.strip()
                             v = v.strip().strip("'\"")
-                            os.environ[k] = v
+                            os.environ.setdefault(k, v)
             except Exception:
                 pass
             break
@@ -99,8 +99,8 @@ class DBWriter:
             }
         ]
 
-        # Cấu hình Mục tiêu 2 (DB2 - Máy chủ ngoài, ví dụ MinhTQ70 trên port 5432)
-        db2_host = os.environ.get("DB2_HOST")
+        # Cấu hình Mục tiêu 2 (DB2 - Máy chủ ngoài, chỉ bật khi DB2_HOST khác rỗng)
+        db2_host = os.environ.get("DB2_HOST", "").strip()
         if db2_host in ("host.docker.internal", "localhost", "127.0.0.1"):
             db2_host = "172.18.0.1"
         if db2_host:

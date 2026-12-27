@@ -26,3 +26,9 @@ legacy
 *.ipynb
 Dockerfile*
 docker-compose*.yml
+frontend/node_modules
+frontend/dist
+local_runtime
+*_evidence
+*.db
+*.sqlite3*

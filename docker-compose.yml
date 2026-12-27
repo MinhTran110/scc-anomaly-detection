@@ -1,19 +1,26 @@
+name: scc-anomaly-detection
+
 services:
-  # 1. Message Broker: Redis Stream (non-blocking, chống file lock)
+  # 1. Message Broker: Redis Stream (non-blocking, bounded MAXLEN)
   redis:
     image: redis:7.2-alpine
     container_name: scc_redis
     ports:
       - "6380:6379"
-    restart: always
+    restart: unless-stopped
     volumes:
       - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
 
-  # 2. Cơ sở dữ liệu: PostgreSQL lưu trữ Time-Series
+  # 2. Canonical Database: PostgreSQL 16 (Official SQL Aggregation Baseline)
   db:
     image: postgres:16-alpine
     container_name: scc_postgres
-    restart: always
+    restart: unless-stopped
     environment:
       POSTGRES_DB: scc_calls
       POSTGRES_USER: postgres
@@ -22,119 +29,189 @@ services:
       - "5433:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
-      - ./timeseries.sql:/docker-entrypoint-initdb.d/init.sql
+      - ./timeseries.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d scc_calls"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
 
-  # 3. Streamlit Real-time Anomaly Monitor Dashboard
-  dashboard:
-    image: scc_test_app:latest
-    container_name: scc_dashboard
-    ports:
-      - "8501:8501"
-    env_file:
-      - .env
+  # 3. One-shot Schema & Migration Initializer (applies 001..011 idempotently)
+  db_init:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: scc_observability_app:v2
+    container_name: scc_db_init
+    command: ["python", "scripts/init_and_verify_pg.py"]
     environment:
-      - REDIS_HOST=redis
-      - REDIS_PORT=6379
-      - DB_HOST=db
-      - DB_PORT=5432
-      - DB_NAME=scc_calls
-      - DB_USER=postgres
-      - DB_PASSWORD=postgrespassword
-      - HTTP_PROXY=http://proxy.fpt.vn:80
-      - HTTPS_PROXY=http://proxy.fpt.vn:80
-      - NO_PROXY=localhost,127.0.0.1,redis,db
-      - ALLOW_RUNTIME_SCHEMA_INIT=false
+      DB1_HOST: db
+      DB1_PORT: "5432"
+      DB1_NAME: scc_calls
+      DB1_USER: postgres
+      DB1_PASSWORD: postgrespassword
+      DB2_HOST: ""
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      ALLOW_RUNTIME_SCHEMA_INIT: "false"
     depends_on:
-      - redis
-      - db
-    volumes:
-      - ./anomaly_detection_python:/app/anomaly_detection_python
-      - ./.env:/app/.env
-      - ./.streamlit:/app/.streamlit
-      - ./.streamlit:/root/.streamlit
-    restart: always
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: "no"
 
-  # Read-only API adapter for the parallel React frontend. This service only
-  # reads existing PostgreSQL/Redis state and does not alter the official
-  # SQL aggregation, ingestion, alerting or Bytewax boundaries.
-  read_only_api:
-    image: scc_test_app:latest
-    container_name: scc_read_only_api
-    command: ["python", "-m", "api.read_only_api"]
+  # 4. Enterprise Observability Backend API (FastAPI v2 -> direct PostgreSQL)
+  fastapi_v2:
+    image: scc_observability_app:v2
+    pull_policy: never
+    container_name: scc_fastapi_v2
+    command: ["python", "-m", "uvicorn", "api.fastapi_app:app", "--host", "0.0.0.0", "--port", "8001"]
     ports:
-      - "127.0.0.1:8001:8001"
+      - "8001:8001"
     environment:
-      - API_HOST=0.0.0.0
-      - API_PORT=8001
-      - DB_HOST=db
-      - DB_PORT=5432
-      - DB_NAME=scc_calls
-      - DB_USER=postgres
-      - DB_PASSWORD=postgrespassword
-      - REDIS_HOST=redis
-      - REDIS_PORT=6379
-      - API_ALLOW_ORIGIN=http://localhost:5173
+      SCC_STORAGE_BACKEND: postgres
+      DB1_HOST: db
+      DB1_PORT: "5432"
+      DB1_NAME: scc_calls
+      DB1_USER: postgres
+      DB1_PASSWORD: postgrespassword
+      DB2_HOST: ""
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      REDIS_STREAM_NAME: scc_call_stream
+      ALLOW_RUNTIME_SCHEMA_INIT: "false"
+      TELEGRAM_BOT_TOKEN: ""
+      TELEGRAM_CHAT_ID: ""
     depends_on:
-      - redis
-      - db
-    volumes:
-      - ./api:/app/api:ro
-      - ./shared_dashboard_queries.py:/app/shared_dashboard_queries.py:ro
-      - ./streaming:/app/streaming:ro
-      - bytewax_shadow_output:/var/lib/bytewax/output:ro
+      db_init:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8001/api/v1/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
     restart: unless-stopped
 
-  # 4. Mock Call Generator (Producer đẩy dữ liệu vào Redis Stream & PostgreSQL)
+  # 5. Decoupled Redis Stream Consumer + Aggregate Rebuild Queue + Detector Worker
+  worker:
+    image: scc_observability_app:v2
+    pull_policy: never
+    container_name: scc_worker
+    command: ["python", "anomaly_detection_python/stream_consumer_worker.py", "--poll-interval", "2.0", "--batch-size", "250"]
+    environment:
+      DB1_HOST: db
+      DB1_PORT: "5432"
+      DB1_NAME: scc_calls
+      DB1_USER: postgres
+      DB1_PASSWORD: postgrespassword
+      DB2_HOST: ""
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      REDIS_STREAM_NAME: scc_call_stream
+      REDIS_CONSUMER_NAME: scc_worker_1
+      ALLOW_RUNTIME_SCHEMA_INIT: "false"
+      TELEGRAM_BOT_TOKEN: ""
+      TELEGRAM_CHAT_ID: ""
+    depends_on:
+      db_init:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # 6. Outbound CDR Producer (fixed DB1=db:5432, DB2 disabled, no auto-Telegram)
   producer:
-    image: scc_test_app:latest
+    image: scc_observability_app:v2
+    pull_policy: never
     container_name: scc_producer
     command: ["python", "anomaly_detection_python/producer.py"]
-    env_file:
-      - .env
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
     environment:
-      - REDIS_HOST=redis
-      - REDIS_PORT=6379
-      - DB_HOST=db
-      - DB_PORT=5432
-      - DB_NAME=scc_calls
-      - DB_USER=postgres
-      - DB_PASSWORD=postgrespassword
-      - HTTP_PROXY=http://proxy.fpt.vn:80
-      - HTTPS_PROXY=http://proxy.fpt.vn:80
-      - NO_PROXY=localhost,127.0.0.1,redis,db
-      - ALLOW_RUNTIME_SCHEMA_INIT=false
+      DB1_HOST: db
+      DB1_PORT: "5432"
+      DB1_NAME: scc_calls
+      DB1_USER: postgres
+      DB1_PASSWORD: postgrespassword
+      DB2_HOST: ""
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      REDIS_STREAM_NAME: scc_call_stream
+      REDIS_STREAM_MAXLEN: "100000"
+      MOCK_CDR_PROFILE: diverse_irregular
+      ALLOW_RUNTIME_SCHEMA_INIT: "false"
+      TELEGRAM_BOT_TOKEN: ""
+      TELEGRAM_CHAT_ID: ""
     depends_on:
-      - redis
-      - db
-    volumes:
-      - ./anomaly_detection_python:/app/anomaly_detection_python
-      - ./.env:/app/.env
-    restart: always
+      db_init:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
 
-  # 5. Grafana demo observability dashboard
+  # 7. Enterprise Observability React SPA (Nginx + /api reverse proxy)
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    image: scc_observability_frontend:v2
+    container_name: scc_frontend
+    ports:
+      - "5173:80"
+    depends_on:
+      fastapi_v2:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # --- Opt-in Legacy & Experimental Profiles (not started by default) ---
+  dashboard:
+    image: scc_observability_app:v2
+    pull_policy: never
+    container_name: scc_dashboard
+    command: ["streamlit", "run", "anomaly_detection_python/dashboard_monitor.py", "--server.port=8501", "--server.address=0.0.0.0"]
+    ports:
+      - "8501:8501"
+    environment:
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      DB1_HOST: db
+      DB1_PORT: "5432"
+      DB1_NAME: scc_calls
+      DB1_USER: postgres
+      DB1_PASSWORD: postgrespassword
+      DB2_HOST: ""
+      ALLOW_RUNTIME_SCHEMA_INIT: "false"
+    depends_on:
+      db_init:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    profiles:
+      - legacy
+    restart: unless-stopped
+
   grafana:
     image: grafana/grafana:11.5.2
     container_name: scc_grafana
     ports:
       - "3000:3000"
     environment:
-      - GF_SECURITY_ADMIN_USER=admin
-      - GF_SECURITY_ADMIN_PASSWORD=admin
-      - GF_USERS_ALLOW_SIGN_UP=false
-      - GF_SERVER_ROOT_URL=http://localhost:3000
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_SERVER_ROOT_URL: http://localhost:3000
     depends_on:
-      - db
+      db:
+        condition: service_healthy
     volumes:
       - grafana_data:/var/lib/grafana
       - ./grafana/provisioning:/etc/grafana/provisioning:ro
-      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - ./grafana/dashboards:/etc/grafana/dashboards:ro
+    profiles:
+      - grafana
     restart: unless-stopped
 
-  # P1.5 isolated runtime smoke/shadow service. It is opt-in and does not
-  # start with the existing SCC services. Redis source integration is added
-  # only after the runtime smoke test and connector review pass.
   bytewax:
     build:
       context: .
@@ -149,7 +226,8 @@ services:
       BYTEWAX_CONSUMER_GROUP: bytewax_shadow_v1
       BYTEWAX_SHADOW_STORE_PATH: /var/lib/bytewax/output/shadow.sqlite3
     depends_on:
-      - redis
+      redis:
+        condition: service_healthy
     volumes:
       - bytewax_shadow_output:/var/lib/bytewax/output
       - bytewax_checkpoint:/var/lib/bytewax/checkpoint
@@ -157,8 +235,6 @@ services:
       - p1_5
     restart: "no"
 
-  # Read-only shadow observation API. It is isolated from official SQL
-  # analytics and is not started by the default Compose profile.
   bytewax_shadow_api:
     build:
       context: .

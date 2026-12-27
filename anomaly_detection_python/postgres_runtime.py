@@ -1075,6 +1075,41 @@ class PostgresRuntimeAdapter:
                         )
                         if cur.rowcount > 0:
                             created += 1
+                        # Mirror into canonical 007 tables (detection_incidents + detection_evidence)
+                        bt_utc = bt_dt.replace(tzinfo=timezone.utc) if bt_dt.tzinfo is None else bt_dt
+                        cur.execute(
+                            """
+                            INSERT INTO public.detection_incidents
+                                (incident_key, entity_type, entity_id, start_time, end_time, error_signature, review_label, evidence_source)
+                            VALUES (%s, %s, %s, %s, %s, %s, 'UNREVIEWED', %s)
+                            ON CONFLICT (incident_key) DO UPDATE SET updated_at = now()
+                            RETURNING incident_id
+                            """,
+                            (key[:150], etype, eid[:150], bt_utc, bt_utc + timedelta(minutes=15), ecode[:150] if ecode else None, det[:255]),
+                        )
+                        det_inc_row = cur.fetchone()
+                        if det_inc_row:
+                            cur.execute(
+                                """
+                                INSERT INTO public.detection_evidence
+                                    (incident_id, candidate_id, bucket_time, entity_type, entity_id, error_signature,
+                                     calls_total, technical_failures, technical_failure_rate, source_reference)
+                                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                                ON CONFLICT (candidate_id, bucket_time, entity_type, entity_id, error_signature) DO NOTHING
+                                """,
+                                (
+                                    det_inc_row[0],
+                                    det[:200],
+                                    bt_utc,
+                                    etype,
+                                    eid[:150],
+                                    (ecode or "NONE")[:150],
+                                    calls_total,
+                                    calls_failed,
+                                    round(error_rate, 8),
+                                    "public.call_timeseries",
+                                ),
+                            )
             conn.commit()
         return created
 
@@ -1192,6 +1227,32 @@ class PostgresRuntimeAdapter:
                     (review_label, incident_id),
                 )
                 updated = _clean_row(cur.fetchone())
+                # Mirror review into canonical 007 tables (detection_incidents + detection_reviews)
+                inc_key = str(updated.get("incident_key") or "")[:150]
+                if inc_key:
+                    cur.execute(
+                        "UPDATE public.detection_incidents SET review_label = %s, updated_at = now() WHERE incident_key = %s RETURNING incident_id",
+                        (review_label, inc_key),
+                    )
+                    det_row = cur.fetchone()
+                    if det_row:
+                        idem_key = f"rev|{det_row['incident_id']}|{review_label}|{reviewer}|{int(time.time() * 1000)}"[:200]
+                        cur.execute(
+                            """
+                            INSERT INTO public.detection_reviews
+                                (incident_id, candidate_id, review_label, reviewer_reference, rationale, idempotency_key)
+                            VALUES (%s, %s, %s, %s, %s, %s)
+                            ON CONFLICT (idempotency_key) DO NOTHING
+                            """,
+                            (
+                                det_row["incident_id"],
+                                str(updated.get("detector_name") or "")[:200],
+                                review_label,
+                                reviewer[:150],
+                                rationale,
+                                idem_key,
+                            ),
+                        )
             conn.commit()
         return updated
 
@@ -1290,6 +1351,35 @@ class PostgresRuntimeAdapter:
                         """,
                         (cand.candidate_id, active_ver, json.dumps(cand.hour_profiles), json.dumps(list(cand.adapted_hours)), json.dumps(eval_res)),
                     )
+                    # Mirror shadow candidate into canonical 009 table (model_adaptation_state)
+                    cur.execute(
+                        """
+                        INSERT INTO public.model_adaptation_state
+                            (candidate_id, parent_model, algorithm, feature_name, window_size,
+                             controller_action, evaluation_status, recommendation, accepted,
+                             model_update, threshold_update, candidate_payload, evaluation_payload, provenance)
+                        VALUES (%s, %s, 'TIME_SLOT_ADWIN_SHADOW', 'calls_total', %s,
+                                'RECOMMEND_REVIEW', %s, %s, %s, false, false, %s::jsonb, %s::jsonb, %s::jsonb)
+                        ON CONFLICT (candidate_id) DO UPDATE SET
+                            evaluation_status=EXCLUDED.evaluation_status,
+                            recommendation=EXCLUDED.recommendation,
+                            accepted=EXCLUDED.accepted,
+                            candidate_payload=EXCLUDED.candidate_payload,
+                            evaluation_payload=EXCLUDED.evaluation_payload,
+                            updated_at=now()
+                        """,
+                        (
+                            cand.candidate_id[:128],
+                            active_ver[:128],
+                            len(stream_rows),
+                            str(eval_res.get("status", "EVALUATED"))[:32],
+                            str(eval_res.get("recommendation", "SHADOW_REVIEW"))[:64],
+                            bool(eval_res.get("accepted", False)),
+                            json.dumps({"adapted_hours": list(cand.adapted_hours), "hour_profiles": cand.hour_profiles}),
+                            json.dumps(eval_res),
+                            json.dumps({"mode": "SHADOW_ONLY", "source": "public.call_timeseries"}),
+                        ),
+                    )
                 conn.commit()
             shadow_candidate_summary = {
                 "candidate_id": cand.candidate_id,
@@ -1298,6 +1388,27 @@ class PostgresRuntimeAdapter:
                 "hour_profiles": {str(h): cand.hour_profiles[str(h)] for h in cand.adapted_hours},
                 "evaluation": eval_res,
             }
+
+        # Mirror ADWIN time-slot checkpoints into canonical 010 table (adwin_signal_checkpoint)
+        if slot_summary:
+            latest_bt = _parse_iso(stream_rows[-1]["bucket_time"]) if stream_rows else datetime.now(timezone.utc)
+            with self._connect() as conn:
+                with conn.cursor() as cur:
+                    for slot_key, state_obj in slot_summary.items():
+                        cur.execute(
+                            """
+                            INSERT INTO public.adwin_signal_checkpoint
+                                (signal_name, detector_version, state_version, last_event_time, state, revision, mode)
+                            VALUES (%s, 'adwin_time_slot_v1', 'ad5.adwin.state.v1', %s, %s::jsonb, 1, 'SHADOW_ONLY')
+                            ON CONFLICT (signal_name, detector_version) DO UPDATE SET
+                                last_event_time=EXCLUDED.last_event_time,
+                                state=EXCLUDED.state,
+                                revision=adwin_signal_checkpoint.revision + 1,
+                                updated_at=now()
+                            """,
+                            (slot_key[:64], latest_bt, json.dumps(state_obj, default=str)),
+                        )
+                conn.commit()
 
         return {
             "active_version": active_ver,
