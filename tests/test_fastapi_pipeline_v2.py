@@ -112,3 +112,59 @@ def test_pipeline_runtime_rejects_conflicting_call_id_payload(tmp_path):
             raise AssertionError("Expected conflicting payload to raise ValueError")
     finally:
         rt.close()
+
+
+def test_enterprise_observability_endpoints_logs_heatmap_ml_dq_health(tmp_path):
+    client, rt = _client(tmp_path)
+    try:
+        # Logs explorer search + detail trace
+        logs = client.get("/api/v1/logs?range=7d&q=carrier:VIETTEL&limit=10")
+        assert logs.status_code == 200
+        ldata = logs.json()["data"]
+        assert ldata["total"] > 0
+        assert all(row["carrier"] == "VIETTEL" for row in ldata["items"])
+        first_call_id = ldata["items"][0]["call_id"]
+
+        trace = client.get(f"/api/v1/logs/{first_call_id}")
+        assert trace.status_code == 200
+        tdata = trace.json()["data"]
+        assert tdata["raw_cdr"]["call_id"] == first_call_id
+        assert len(tdata["processing_timeline"]) == 4
+
+        # Carrier detail
+        cdet = client.get("/api/v1/carriers/VIETTEL/detail?range=7d")
+        assert cdet.status_code == 200
+        assert cdet.json()["data"]["summary"]["carrier"] == "VIETTEL"
+
+        # Heatmap + period comparison
+        hm = client.get("/api/v1/analytics/heatmap?range=7d")
+        assert hm.status_code == 200
+        hmdata = hm.json()["data"]
+        assert len(hmdata["heatmap"]["days"]) == 7
+        assert "deltas" in hmdata["comparison"]
+
+        # Anomalies separation
+        anoms = client.get("/api/v1/anomalies?range=all")
+        assert anoms.status_code == 200
+        for row in anoms.json()["data"]:
+            assert row["classification"] in {"OFFICIAL_BASELINE", "SHADOW_ML", "UNCERTAIN"}
+
+        # ML & Drift 7-detector inventory
+        ml = client.get("/api/v1/ml/detectors")
+        assert ml.status_code == 200
+        names = {d["name"] for d in ml.json()["data"]["detectors"]}
+        assert {
+            "P1_4_STATIC", "AD2_DYNAMIC", "ML_IF_ONLY", "ML_ENGINE_FULL",
+            "HST_RUNTIME_SHADOW", "ADWIN_DRIFT", "LEARNING_CONTROLLER",
+        }.issubset(names)
+
+        # Data quality & System health
+        dq = client.get("/api/v1/data-quality")
+        assert dq.status_code == 200
+        assert dq.json()["data"]["reconciliation"]["mismatch_count"] == 0
+
+        sh = client.get("/api/v1/system/health")
+        assert sh.status_code == 200
+        assert len(sh.json()["data"]["services"]) == 6
+    finally:
+        rt.close()

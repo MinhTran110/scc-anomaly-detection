@@ -90,41 +90,165 @@ class GovernanceDecisionRequest(BaseModel):
     action: Literal["PROMOTE", "ROLLBACK"]
 
 
+RangeParam = Literal["15m", "1h", "6h", "24h", "7d", "30d", "all"]
+
+
 @app.get("/api/v1/health")
 def health():
     return envelope(get_runtime().health(), source="runtime_health")
 
 
 @app.get("/api/v1/operations/summary")
-def operations_summary(range: Literal["24h", "7d", "all"] = Query(default="24h")):
-    return envelope(get_runtime().summary(range))
+def operations_summary(
+    range: RangeParam = Query(default="24h"),
+    start: str | None = Query(default=None),
+    end: str | None = Query(default=None),
+    carrier: str | None = Query(default=None),
+    error_code: str | None = Query(default=None),
+):
+    return envelope(get_runtime().summary(range, start=start, end=end, carrier=carrier, error_code=error_code))
 
 
 @app.get("/api/v1/operations/timeseries")
-def operations_timeseries(range: Literal["24h", "7d", "all"] = Query(default="24h")):
-    return envelope(get_runtime().timeseries(range))
+def operations_timeseries(
+    range: RangeParam = Query(default="24h"),
+    start: str | None = Query(default=None),
+    end: str | None = Query(default=None),
+    carrier: str | None = Query(default=None),
+    error_code: str | None = Query(default=None),
+):
+    return envelope(get_runtime().timeseries(range, start=start, end=end, carrier=carrier, error_code=error_code))
 
 
 @app.get("/api/v1/carriers/observations")
 def carriers_observations(
-    range: Literal["24h", "7d", "all"] = Query(default="24h"),
+    range: RangeParam = Query(default="24h"),
+    start: str | None = Query(default=None),
+    end: str | None = Query(default=None),
     carrier: str | None = Query(default=None),
+    error_code: str | None = Query(default=None),
 ):
-    return envelope(get_runtime().carriers(range, carrier=carrier))
+    return envelope(get_runtime().carriers(range, carrier=carrier, start=start, end=end, error_code=error_code))
+
+
+@app.get("/api/v1/carriers/{carrier}/detail")
+def carrier_detail(
+    carrier: str,
+    range: RangeParam = Query(default="7d"),
+    start: str | None = Query(default=None),
+    end: str | None = Query(default=None),
+):
+    return envelope(get_runtime().carrier_detail(carrier, range_key=range, start=start, end=end))
 
 
 @app.get("/api/v1/errors/breakdown")
 def errors_breakdown(
-    range: Literal["24h", "7d", "all"] = Query(default="24h"),
+    range: RangeParam = Query(default="24h"),
+    start: str | None = Query(default=None),
+    end: str | None = Query(default=None),
     carrier: str | None = Query(default=None),
     error_code: str | None = Query(default=None),
 ):
-    return envelope(get_runtime().errors(range, carrier=carrier, error_code=error_code), source="error_detail")
+    return envelope(
+        get_runtime().errors(range, carrier=carrier, error_code=error_code, start=start, end=end),
+        source="error_detail",
+    )
 
 
 @app.get("/api/v1/analytics/duration-golden-hour")
-def duration_golden_hour(range: Literal["24h", "7d", "all"] = Query(default="7d")):
-    return envelope(get_runtime().duration_golden_hour(range), source="duration_analytics")
+def duration_golden_hour(
+    range: RangeParam = Query(default="7d"),
+    start: str | None = Query(default=None),
+    end: str | None = Query(default=None),
+    carrier: str | None = Query(default=None),
+    error_code: str | None = Query(default=None),
+):
+    return envelope(
+        get_runtime().duration_golden_hour(range, start=start, end=end, carrier=carrier, error_code=error_code),
+        source="duration_analytics",
+    )
+
+
+@app.get("/api/v1/analytics/heatmap")
+def analytics_heatmap(
+    range: RangeParam = Query(default="7d"),
+    start: str | None = Query(default=None),
+    end: str | None = Query(default=None),
+    carrier: str | None = Query(default=None),
+    error_code: str | None = Query(default=None),
+):
+    return envelope(
+        get_runtime().analytics_heatmap_and_compare(
+            range_key=range, start=start, end=end, carrier=carrier, error_code=error_code
+        ),
+        source="analytics_heatmap",
+    )
+
+
+@app.get("/api/v1/anomalies")
+def list_anomalies(
+    range: RangeParam = Query(default="all"),
+    start: str | None = Query(default=None),
+    end: str | None = Query(default=None),
+    carrier: str | None = Query(default=None),
+    error_code: str | None = Query(default=None),
+    detector: str | None = Query(default=None),
+    classification: str | None = Query(default=None),
+    review_label: str | None = Query(default=None),
+    limit: int = Query(default=150, ge=1, le=500),
+):
+    return envelope(
+        get_runtime().list_anomalies(
+            range_key=range,
+            start=start,
+            end=end,
+            carrier=carrier,
+            error_code=error_code,
+            detector=detector,
+            classification=classification,
+            review_label=review_label,
+            limit=limit,
+        ),
+        source="anomalies",
+    )
+
+
+@app.get("/api/v1/logs")
+def query_logs(
+    range: RangeParam = Query(default="24h"),
+    start: str | None = Query(default=None),
+    end: str | None = Query(default=None),
+    q: str | None = Query(default=None),
+    carrier: str | None = Query(default=None),
+    error_code: str | None = Query(default=None),
+    result_class: str | None = Query(default=None),
+    data_quality: str | None = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+):
+    return envelope(
+        get_runtime().query_logs(
+            range_key=range,
+            start=start,
+            end=end,
+            q=q,
+            carrier=carrier,
+            error_code=error_code,
+            result_class=result_class,
+            data_quality=data_quality,
+            limit=limit,
+            offset=offset,
+        ),
+        source="calls_stream_logs",
+    )
+
+
+@app.get("/api/v1/logs/{call_id}")
+def log_detail(call_id: int):
+    try:
+        return envelope(get_runtime().log_detail(call_id), source="calls_stream_trace")
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 @app.get("/api/v1/incidents")
@@ -137,6 +261,14 @@ def list_incidents(
         get_runtime().list_incidents(severity=severity, review_label=review_label, limit=limit),
         source="detection_incidents",
     )
+
+
+@app.get("/api/v1/incidents/{incident_id}")
+def incident_detail(incident_id: int):
+    try:
+        return envelope(get_runtime().incident_detail(incident_id), source="detection_incidents")
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 @app.post("/api/v1/incidents/{incident_id}/review")
@@ -153,6 +285,21 @@ def review_incident(incident_id: int, body: ReviewRequest):
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/v1/ml/detectors")
+def ml_detectors():
+    return envelope(get_runtime().ml_detectors_overview(), source="ml_detectors")
+
+
+@app.get("/api/v1/data-quality")
+def data_quality():
+    return envelope(get_runtime().data_quality_report(), source="data_quality")
+
+
+@app.get("/api/v1/system/health")
+def system_health():
+    return envelope(get_runtime().system_health_matrix(), source="system_health")
 
 
 @app.get("/api/v1/governance/adaptation")
