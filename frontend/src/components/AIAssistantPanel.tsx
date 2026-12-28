@@ -539,7 +539,7 @@ export function AIAssistantPanel() {
           }}
         >
           <textarea
-            rows={1}
+            rows={2}
             value={input}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={(e) => {

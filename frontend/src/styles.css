@@ -1075,6 +1075,12 @@ h3 {
   border-bottom: 1px solid var(--border);
   vertical-align: top;
   color: var(--text-main);
+  word-break: break-word;
+}
+
+.ai-md-table code {
+  white-space: normal;
+  word-break: break-all;
 }
 
 .ai-md-table tr:last-child td {
