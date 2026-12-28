@@ -57,7 +57,10 @@ function Shell() {
 
   return (
     <div className="enterprise-shell">
-      <Sidebar activeAnomalies={health?.counts.unreviewed_incidents ?? health?.counts.detection_incidents ?? 0} />
+      <Sidebar
+        activeAnomalies={health?.counts.unreviewed_anomalies ?? health?.counts.unreviewed_incidents ?? 0}
+        openIncidents={health?.counts.open_incidents ?? health?.counts.unreviewed_incidents ?? 0}
+      />
       <div className="enterprise-main">
         <TopHeader health={health} onSimulate={handleSimulate} simBusy={simBusy} />
         {page !== 'settings' && page !== 'system-health' && page !== 'campaigns' && <GlobalFilterBar />}

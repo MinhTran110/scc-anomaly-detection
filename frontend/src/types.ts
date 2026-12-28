@@ -48,6 +48,9 @@ export interface HealthData {
     call_timeseries: number
     detection_incidents: number
     unreviewed_incidents?: number
+    unreviewed_anomalies?: number
+    open_incidents?: number
+    total_episodes?: number
   }
   reconciliation: { status: string; raw_buckets: number; agg_buckets: number; mismatch_count: number }
 }
@@ -116,9 +119,15 @@ export interface ErrorRow {
 
 export interface AnomalyRow {
   incident_id: number
+  episode_key?: string
   incident_key: string
   bucket_time: string
+  start_time?: string
+  end_time?: string
   bucket_end?: string
+  duration_minutes?: number
+  affected_buckets?: number
+  member_incident_ids?: number[]
   severity: 'P1' | 'P2' | 'ML_RISK'
   detector_name: string
   classification?: 'OFFICIAL_BASELINE' | 'SHADOW_ML' | 'UNCERTAIN'
@@ -128,10 +137,15 @@ export interface AnomalyRow {
   calls_total: number
   calls_failed: number
   error_rate: number
+  peak_error_rate?: number
   avg_duration: number
   anomaly_score: number | null
   top_reason: string
   review_label: 'UNREVIEWED' | 'CONFIRMED' | 'FALSE_POSITIVE' | 'INCONCLUSIVE'
+  lifecycle_status?: 'OPEN' | 'ACKNOWLEDGED' | 'RESOLVED'
+  assigned_to?: string | null
+  acknowledged_at?: string | null
+  resolved_at?: string | null
   created_at: string
   updated_at: string
   evidence?: {
@@ -148,6 +162,7 @@ export interface AnomalyRow {
 export interface IncidentDetailData extends AnomalyRow {
   bucket_end: string
   related_cdr_count: number
+  member_anomalies?: AnomalyRow[]
   reviews: Array<{
     review_id: number
     incident_id: number

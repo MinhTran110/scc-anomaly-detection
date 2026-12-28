@@ -232,6 +232,15 @@ class PipelineRuntime:
                     status      TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued', 'in_progress', 'done', 'failed', 'declined')),
                     PRIMARY KEY (campaign_id, customer_id)
                 );
+
+                CREATE TABLE IF NOT EXISTS incident_episode_state (
+                    episode_key      TEXT PRIMARY KEY,
+                    lifecycle_status TEXT NOT NULL DEFAULT 'OPEN' CHECK (lifecycle_status IN ('OPEN', 'ACKNOWLEDGED', 'RESOLVED')),
+                    assigned_to      TEXT,
+                    acknowledged_at  TEXT,
+                    resolved_at      TEXT,
+                    updated_at       TEXT NOT NULL
+                );
                 """
             )
             now_iso = _fmt_utc(datetime.now(timezone.utc))
@@ -761,6 +770,8 @@ class PipelineRuntime:
             )
             active_ver, _ = self._active_hour_profiles()
             reconcile = self.reconcile_raw_vs_aggregate()
+        episodes = self.list_incidents(limit=500)
+        open_episodes = sum(1 for ep in episodes if ep.get("lifecycle_status") != "RESOLVED")
         return {
             "service": "scc-outbound-fastapi-v2",
             "status": "healthy",
@@ -774,6 +785,9 @@ class PipelineRuntime:
                 "call_timeseries": ts_cnt,
                 "detection_incidents": inc_cnt,
                 "unreviewed_incidents": unreviewed_cnt,
+                "unreviewed_anomalies": unreviewed_cnt,
+                "open_incidents": open_episodes,
+                "total_episodes": len(episodes),
             },
             "reconciliation": reconcile,
         }
@@ -1218,25 +1232,63 @@ class PipelineRuntime:
         }
 
     # ------------------------------------------------------------------
-    # Incidents & NOC Review (Ground Truth Feedback Loop)
+    # Incidents & NOC Review (Grouped Episodes + Ground Truth Feedback Loop)
     # ------------------------------------------------------------------
-    def list_incidents(self, *, severity: str | None = None, review_label: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
-        clauses = []
-        args: list[Any] = []
-        if severity and severity != "All":
-            clauses.append("severity = ?")
-            args.append(severity)
-        if review_label and review_label != "All":
-            clauses.append("review_label = ?")
-            args.append(review_label)
-        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        args.append(min(max(int(limit), 1), 500))
+    def _all_episodes_sqlite(self) -> tuple[list[dict[str, Any]], dict[int, dict[str, Any]]]:
+        from anomaly_detection_python.incident_episodes import group_anomalies_into_episodes
         with self._lock:
-            rows = self._conn.execute(
-                f"SELECT * FROM detection_incidents {where} ORDER BY bucket_time DESC, incident_id DESC LIMIT ?",
-                args,
-            ).fetchall()
-        return [dict(r) for r in rows]
+            raw = [dict(r) for r in self._conn.execute("SELECT * FROM detection_incidents ORDER BY bucket_time ASC, incident_id ASC").fetchall()]
+            lmap = {str(r["episode_key"]): dict(r) for r in self._conn.execute("SELECT * FROM incident_episode_state").fetchall()}
+        by_id = {int(r["incident_id"]): r for r in raw}
+        return group_anomalies_into_episodes(raw, lifecycle_map=lmap), by_id
+
+    def list_incidents(
+        self,
+        *,
+        severity: str | None = None,
+        review_label: str | None = None,
+        lifecycle_status: str | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        episodes, _ = self._all_episodes_sqlite()
+        out = []
+        for ep in episodes:
+            if severity and severity != "All" and ep["severity"] != severity:
+                continue
+            if review_label and review_label != "All" and ep["review_label"] != review_label:
+                continue
+            if lifecycle_status and lifecycle_status != "All" and ep["lifecycle_status"] != lifecycle_status:
+                continue
+            out.append(ep)
+            if len(out) >= min(max(int(limit), 1), 500):
+                break
+        return out
+
+    def update_incident_lifecycle(self, incident_id: int, *, action: str, actor: str = "noc_operator", note: str = "") -> dict[str, Any]:
+        if action not in {"ACKNOWLEDGE", "RESOLVE", "REOPEN"}:
+            raise ValueError(f"Unsupported lifecycle action={action}")
+        episodes, _ = self._all_episodes_sqlite()
+        ep = next((e for e in episodes if int(incident_id) in e["member_incident_ids"]), None)
+        if not ep:
+            raise KeyError(f"Incident {incident_id} not found")
+        now_iso = _fmt_utc(datetime.now(timezone.utc))
+        next_status = "ACKNOWLEDGED" if action == "ACKNOWLEDGE" else ("RESOLVED" if action == "RESOLVE" else "OPEN")
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO incident_episode_state (episode_key, lifecycle_status, assigned_to, acknowledged_at, resolved_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(episode_key) DO UPDATE SET
+                    lifecycle_status=excluded.lifecycle_status,
+                    assigned_to=COALESCE(excluded.assigned_to, incident_episode_state.assigned_to),
+                    acknowledged_at=CASE WHEN excluded.lifecycle_status='OPEN' THEN NULL ELSE COALESCE(incident_episode_state.acknowledged_at, excluded.acknowledged_at) END,
+                    resolved_at=CASE WHEN excluded.lifecycle_status='RESOLVED' THEN excluded.resolved_at ELSE NULL END,
+                    updated_at=excluded.updated_at
+                """,
+                (ep["episode_key"], next_status, actor, now_iso if next_status != "OPEN" else None, now_iso if next_status == "RESOLVED" else None, now_iso),
+            )
+            self._conn.commit()
+        return self.incident_detail(ep["incident_id"])
 
     def submit_incident_review(
         self,
@@ -1248,26 +1300,37 @@ class PipelineRuntime:
     ) -> dict[str, Any]:
         if review_label not in {"CONFIRMED", "FALSE_POSITIVE", "INCONCLUSIVE"}:
             raise ValueError(f"Unsupported review_label={review_label}")
+        episodes, _ = self._all_episodes_sqlite()
+        ep = next((e for e in episodes if int(incident_id) in e["member_incident_ids"]), None)
+        if not ep:
+            raise KeyError(f"Incident {incident_id} not found")
         now_iso = _fmt_utc(datetime.now(timezone.utc))
+        next_life = "RESOLVED" if review_label in {"CONFIRMED", "FALSE_POSITIVE"} else "ACKNOWLEDGED"
         with self._lock:
-            exists = self._conn.execute(
-                "SELECT incident_id FROM detection_incidents WHERE incident_id = ?", (incident_id,)
-            ).fetchone()
-            if not exists:
-                raise KeyError(f"Incident {incident_id} not found")
             self._conn.execute(
                 "INSERT INTO detection_reviews (incident_id, review_label, reviewer, rationale, submitted_at) VALUES (?, ?, ?, ?, ?)",
-                (incident_id, review_label, reviewer, rationale, now_iso),
+                (ep["incident_id"], review_label, reviewer, rationale, now_iso),
+            )
+            qmarks = ",".join("?" for _ in ep["member_incident_ids"])
+            self._conn.execute(
+                f"UPDATE detection_incidents SET review_label = ?, updated_at = ? WHERE incident_id IN ({qmarks})",
+                [review_label, now_iso, *ep["member_incident_ids"]],
             )
             self._conn.execute(
-                "UPDATE detection_incidents SET review_label = ?, updated_at = ? WHERE incident_id = ?",
-                (review_label, now_iso, incident_id),
+                """
+                INSERT INTO incident_episode_state (episode_key, lifecycle_status, assigned_to, acknowledged_at, resolved_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(episode_key) DO UPDATE SET
+                    lifecycle_status=excluded.lifecycle_status,
+                    assigned_to=COALESCE(excluded.assigned_to, incident_episode_state.assigned_to),
+                    acknowledged_at=COALESCE(incident_episode_state.acknowledged_at, excluded.acknowledged_at),
+                    resolved_at=CASE WHEN excluded.lifecycle_status='RESOLVED' THEN excluded.resolved_at ELSE incident_episode_state.resolved_at END,
+                    updated_at=excluded.updated_at
+                """,
+                (ep["episode_key"], next_life, reviewer, now_iso, now_iso if next_life == "RESOLVED" else None, now_iso),
             )
             self._conn.commit()
-            updated = dict(
-                self._conn.execute("SELECT * FROM detection_incidents WHERE incident_id = ?", (incident_id,)).fetchone()
-            )
-        return updated
+        return self.incident_detail(ep["incident_id"])
 
     # ------------------------------------------------------------------
     # Time-Slot ADWIN + Health-Guarded Learning Controller Governance
@@ -1864,41 +1927,65 @@ class PipelineRuntime:
         return out
 
     def incident_detail(self, incident_id: int) -> dict[str, Any]:
-        """Sentry-style incident detail with review timeline and related CDR count."""
+        """Sentry-style grouped incident episode detail with member buckets and review timeline."""
+        episodes, by_id = self._all_episodes_sqlite()
+        ep = next((e for e in episodes if int(incident_id) in e["member_incident_ids"]), None)
+        if not ep:
+            raise KeyError(f"Incident {incident_id} not found")
+        member_ids = ep["member_incident_ids"]
+        member_anomalies = [by_id[mid] for mid in member_ids if mid in by_id]
+        qmarks = ",".join("?" for _ in member_ids)
         with self._lock:
-            row = self._conn.execute("SELECT * FROM detection_incidents WHERE incident_id = ?", (incident_id,)).fetchone()
-            if not row:
-                raise KeyError(f"Incident {incident_id} not found")
-            inc = dict(row)
             reviews = [
                 dict(r)
                 for r in self._conn.execute(
-                    "SELECT * FROM detection_reviews WHERE incident_id = ? ORDER BY submitted_at ASC",
-                    (incident_id,),
+                    f"SELECT * FROM detection_reviews WHERE incident_id IN ({qmarks}) ORDER BY submitted_at ASC",
+                    member_ids,
                 ).fetchall()
             ]
-            b_start = _parse_iso(inc["bucket_time"])
-            b_end_iso = _fmt_utc(b_start + timedelta(minutes=15))
             cdr_count = int(
                 self._conn.execute(
                     "SELECT COUNT(*) FROM calls_stream WHERE start_time >= ? AND start_time < ?",
-                    (inc["bucket_time"], b_end_iso),
+                    (ep["start_time"], ep["end_time"]),
                 ).fetchone()[0]
             )
         timeline = [
-            {"timestamp": inc["bucket_time"], "event": "WINDOW_OBSERVED", "detail": f"{inc['calls_total']} calls, {inc['calls_failed']} SIP errors"},
-            {"timestamp": inc["created_at"], "event": "DETECTED", "detail": f"{inc['detector_name']} flagged {inc['severity']}: {inc['top_reason']}"},
+            {
+                "timestamp": ep["start_time"],
+                "event": "EPISODE_STARTED",
+                "detail": f"{ep['affected_buckets']} bucket(s) ({ep['duration_minutes']}m) · {ep['calls_total']} calls · {ep['calls_failed']} SIP errors",
+            }
         ]
+        for m in member_anomalies:
+            timeline.append({
+                "timestamp": m["bucket_time"],
+                "event": "BUCKET_DETECTED",
+                "detail": f"#{m['incident_id']} {m['detector_name']} ({m['severity']}): {m['top_reason']}",
+            })
+        if ep.get("acknowledged_at"):
+            timeline.append({
+                "timestamp": ep["acknowledged_at"],
+                "event": "ACKNOWLEDGED",
+                "detail": f"Claimed by {ep.get('assigned_to') or 'noc_operator'}",
+            })
         for rev in reviews:
             timeline.append({
                 "timestamp": rev["submitted_at"],
                 "event": f"REVIEW_{rev['review_label']}",
                 "detail": f"By {rev['reviewer']}: {rev['rationale'] or '(no note)'}",
             })
+        if ep.get("resolved_at"):
+            timeline.append({
+                "timestamp": ep["resolved_at"],
+                "event": "RESOLVED",
+                "detail": f"Episode closed ({ep['review_label']})",
+            })
+        timeline.sort(key=lambda t: str(t["timestamp"]))
         return {
-            **inc,
-            "bucket_end": b_end_iso,
+            **ep,
+            "bucket_end": ep["end_time"],
             "related_cdr_count": cdr_count,
+            "member_anomalies": member_anomalies,
             "reviews": reviews,
             "timeline": timeline,
         }

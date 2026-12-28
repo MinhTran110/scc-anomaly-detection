@@ -39,7 +39,13 @@ const NAV_ITEMS: NavItem[] = [
   { id: 'settings', num: '11', label: 'Settings', icon: <Settings size={16} />, group: 'PLATFORM' },
 ]
 
-export function Sidebar({ activeAnomalies }: { activeAnomalies: number }) {
+export function Sidebar({
+  activeAnomalies,
+  openIncidents,
+}: {
+  activeAnomalies: number
+  openIncidents: number
+}) {
   const { page, setPage, prefs, updatePrefs } = useFilters()
   const collapsed = prefs.sidebarCollapsed
   const groups = ['MONITORING', 'INVESTIGATION', 'INTELLIGENCE', 'PLATFORM']
@@ -79,8 +85,11 @@ export function Sidebar({ activeAnomalies }: { activeAnomalies: number }) {
                   <>
                     <span className="nav-num">{item.num}</span>
                     <span className="nav-label">{item.label}</span>
-                    {(item.id === 'anomalies' || item.id === 'incidents') && activeAnomalies > 0 && (
-                      <span className="nav-badge">{activeAnomalies}</span>
+                    {item.id === 'anomalies' && activeAnomalies > 0 && (
+                      <span className="nav-badge" title="Unreviewed raw 15m anomalies">{activeAnomalies}</span>
+                    )}
+                    {item.id === 'incidents' && openIncidents > 0 && (
+                      <span className="nav-badge" title="Open / Acknowledged grouped NOC incidents">{openIncidents}</span>
                     )}
                   </>
                 )}

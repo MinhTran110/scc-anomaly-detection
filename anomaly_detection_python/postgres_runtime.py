@@ -243,6 +243,16 @@ class PostgresRuntimeAdapter:
                         rationale     TEXT,
                         submitted_at  TIMESTAMPTZ NOT NULL DEFAULT now()
                     );
+
+                    CREATE TABLE IF NOT EXISTS public.incident_episode_state (
+                        episode_key      VARCHAR(200) PRIMARY KEY,
+                        lifecycle_status VARCHAR(20) NOT NULL DEFAULT 'OPEN'
+                            CHECK (lifecycle_status IN ('OPEN', 'ACKNOWLEDGED', 'RESOLVED')),
+                        assigned_to      VARCHAR(100),
+                        acknowledged_at  TIMESTAMPTZ,
+                        resolved_at      TIMESTAMPTZ,
+                        updated_at       TIMESTAMPTZ NOT NULL DEFAULT now()
+                    );
                     """
                 )
             conn.commit()
@@ -315,6 +325,8 @@ class PostgresRuntimeAdapter:
                 cur.execute("SELECT COUNT(*) FROM public.runtime_anomalies WHERE review_label = 'UNREVIEWED'")
                 unreviewed_cnt = int(cur.fetchone()[0])
                 active_ver, _ = self._active_hour_profiles(cur)
+        episodes = self.list_incidents(limit=500)
+        open_episodes = sum(1 for ep in episodes if ep.get("lifecycle_status") != "RESOLVED")
         reconcile = self.reconcile_raw_vs_aggregate()
         return {
             "service": "scc-outbound-fastapi-v2",
@@ -328,6 +340,9 @@ class PostgresRuntimeAdapter:
                 "call_timeseries": ts_cnt,
                 "detection_incidents": inc_cnt,
                 "unreviewed_incidents": unreviewed_cnt,
+                "unreviewed_anomalies": unreviewed_cnt,
+                "open_incidents": open_episodes,
+                "total_episodes": len(episodes),
             },
             "reconciliation": reconcile,
         }
@@ -1213,64 +1228,194 @@ class PostgresRuntimeAdapter:
             out.append(item)
         return out
 
-    def list_incidents(self, *, severity: str | None = None, review_label: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
-        clauses, args = [], []
-        if severity and severity != "All":
-            clauses.append("severity = %s")
-            args.append(severity)
-        if review_label and review_label != "All":
-            clauses.append("review_label = %s")
-            args.append(review_label)
-        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    def _all_episodes_pg(self) -> tuple[list[dict[str, Any]], dict[int, dict[str, Any]]]:
+        try:
+            from anomaly_detection_python.incident_episodes import group_anomalies_into_episodes
+        except ImportError:
+            from incident_episodes import group_anomalies_into_episodes
+        with self._connect() as conn:
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute("SELECT * FROM public.runtime_anomalies ORDER BY bucket_time ASC, incident_id ASC")
+                raw = [_clean_row(r) for r in cur.fetchall()]
+                cur.execute("SELECT * FROM public.incident_episode_state")
+                lmap = {str(r["episode_key"]): _clean_row(r) for r in cur.fetchall()}
+        by_id = {int(r["incident_id"]): r for r in raw}
+        episodes = group_anomalies_into_episodes(raw, lifecycle_map=lmap)
+        return episodes, by_id
+
+    def list_incidents(
+        self,
+        *,
+        severity: str | None = None,
+        review_label: str | None = None,
+        lifecycle_status: str | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        episodes, _ = self._all_episodes_pg()
+        out = []
+        for ep in episodes:
+            if severity and severity != "All" and ep["severity"] != severity:
+                continue
+            if review_label and review_label != "All" and ep["review_label"] != review_label:
+                continue
+            if lifecycle_status and lifecycle_status != "All" and ep["lifecycle_status"] != lifecycle_status:
+                continue
+            out.append(ep)
+            if len(out) >= min(max(int(limit), 1), 500):
+                break
+        return out
+
+    def incident_detail(self, incident_id: int) -> dict[str, Any]:
+        episodes, by_id = self._all_episodes_pg()
+        ep = next((e for e in episodes if int(incident_id) in e["member_incident_ids"]), None)
+        if not ep:
+            raise KeyError(f"Incident {incident_id} not found")
+        member_ids = ep["member_incident_ids"]
+        member_anomalies = [by_id[mid] for mid in member_ids if mid in by_id]
+        start_dt = _parse_iso(ep["start_time"]).replace(tzinfo=None)
+        end_dt = _parse_iso(ep["end_time"]).replace(tzinfo=None)
+
         with self._connect() as conn:
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
                 cur.execute(
-                    f"SELECT * FROM public.runtime_anomalies {where} ORDER BY bucket_time DESC, incident_id DESC LIMIT %s",
-                    [*args, min(max(int(limit), 1), 500)],
+                    "SELECT * FROM public.runtime_anomaly_reviews WHERE incident_id = ANY(%s) ORDER BY submitted_at ASC",
+                    (member_ids,),
                 )
-                return [_clean_row(r) for r in cur.fetchall()]
-
-    def incident_detail(self, incident_id: int) -> dict[str, Any]:
-        with self._connect() as conn:
-            with conn.cursor(cursor_factory=RealDictCursor) as cur:
-                cur.execute("SELECT * FROM public.runtime_anomalies WHERE incident_id = %s", (incident_id,))
-                row = cur.fetchone()
-                if not row:
-                    raise KeyError(f"Incident {incident_id} not found")
-                inc = _clean_row(row)
-                cur.execute("SELECT * FROM public.runtime_anomaly_reviews WHERE incident_id = %s ORDER BY submitted_at ASC", (incident_id,))
                 reviews = [_clean_row(r) for r in cur.fetchall()]
-                b_end_dt = row["bucket_time"] + timedelta(minutes=15)
-                cur.execute("SELECT COUNT(*)::int AS cnt FROM public.calls_stream WHERE start_time >= %s AND start_time < %s", (row["bucket_time"], b_end_dt))
+                cur.execute(
+                    "SELECT COUNT(*)::int AS cnt FROM public.calls_stream WHERE start_time >= %s AND start_time < %s",
+                    (start_dt, end_dt),
+                )
                 cdr_count = int(cur.fetchone()["cnt"])
+
         timeline = [
-            {"timestamp": inc["bucket_time"], "event": "WINDOW_OBSERVED", "detail": f"{inc['calls_total']} calls, {inc['calls_failed']} SIP errors"},
-            {"timestamp": inc["created_at"], "event": "DETECTED", "detail": f"{inc['detector_name']} flagged {inc['severity']}: {inc['top_reason']}"},
+            {
+                "timestamp": ep["start_time"],
+                "event": "EPISODE_STARTED",
+                "detail": f"{ep['affected_buckets']} bucket(s) ({ep['duration_minutes']}m) · {ep['calls_total']} calls · {ep['calls_failed']} SIP errors",
+            }
         ]
+        for m in member_anomalies:
+            timeline.append({
+                "timestamp": m["bucket_time"],
+                "event": "BUCKET_DETECTED",
+                "detail": f"#{m['incident_id']} {m['detector_name']} ({m['severity']}): {m['top_reason']}",
+            })
+        if ep.get("acknowledged_at"):
+            timeline.append({
+                "timestamp": ep["acknowledged_at"],
+                "event": "ACKNOWLEDGED",
+                "detail": f"Claimed by {ep.get('assigned_to') or 'noc_operator'}",
+            })
         for rev in reviews:
-            timeline.append({"timestamp": rev["submitted_at"], "event": f"REVIEW_{rev['review_label']}", "detail": f"By {rev['reviewer']}: {rev['rationale'] or '(no note)'}"})
-        return {**inc, "bucket_end": _fmt_utc(b_end_dt), "related_cdr_count": cdr_count, "reviews": reviews, "timeline": timeline}
+            timeline.append({
+                "timestamp": rev["submitted_at"],
+                "event": f"REVIEW_{rev['review_label']}",
+                "detail": f"By {rev['reviewer']}: {rev['rationale'] or '(no note)'}",
+            })
+        if ep.get("resolved_at"):
+            timeline.append({
+                "timestamp": ep["resolved_at"],
+                "event": "RESOLVED",
+                "detail": f"Episode closed ({ep['review_label']})",
+            })
+        timeline.sort(key=lambda t: str(t["timestamp"]))
+        return {
+            **ep,
+            "bucket_end": ep["end_time"],
+            "related_cdr_count": cdr_count,
+            "member_anomalies": member_anomalies,
+            "reviews": reviews,
+            "timeline": timeline,
+        }
+
+    def update_incident_lifecycle(
+        self,
+        incident_id: int,
+        *,
+        action: str,
+        actor: str = "noc_operator",
+        note: str = "",
+    ) -> dict[str, Any]:
+        if action not in {"ACKNOWLEDGE", "RESOLVE", "REOPEN"}:
+            raise ValueError(f"Unsupported lifecycle action={action}")
+        episodes, _ = self._all_episodes_pg()
+        ep = next((e for e in episodes if int(incident_id) in e["member_incident_ids"]), None)
+        if not ep:
+            raise KeyError(f"Incident {incident_id} not found")
+        next_status = "ACKNOWLEDGED" if action == "ACKNOWLEDGE" else ("RESOLVED" if action == "RESOLVE" else "OPEN")
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO public.incident_episode_state
+                        (episode_key, lifecycle_status, assigned_to, acknowledged_at, resolved_at, updated_at)
+                    VALUES (
+                        %s, %s, %s,
+                        CASE WHEN %s IN ('ACKNOWLEDGED', 'RESOLVED') THEN now() ELSE NULL END,
+                        CASE WHEN %s = 'RESOLVED' THEN now() ELSE NULL END,
+                        now()
+                    )
+                    ON CONFLICT (episode_key) DO UPDATE SET
+                        lifecycle_status = EXCLUDED.lifecycle_status,
+                        assigned_to = COALESCE(EXCLUDED.assigned_to, incident_episode_state.assigned_to),
+                        acknowledged_at = CASE
+                            WHEN EXCLUDED.lifecycle_status = 'OPEN' THEN NULL
+                            ELSE COALESCE(incident_episode_state.acknowledged_at, now())
+                        END,
+                        resolved_at = CASE
+                            WHEN EXCLUDED.lifecycle_status = 'RESOLVED' THEN now()
+                            ELSE NULL
+                        END,
+                        updated_at = now()
+                    """,
+                    (ep["episode_key"], next_status, actor[:100], next_status, next_status),
+                )
+            conn.commit()
+        return self.incident_detail(ep["incident_id"])
 
     def submit_incident_review(self, incident_id: int, *, review_label: str, reviewer: str = "noc_operator", rationale: str = "") -> dict[str, Any]:
         if review_label not in {"CONFIRMED", "FALSE_POSITIVE", "INCONCLUSIVE"}:
             raise ValueError(f"Unsupported review_label={review_label}")
+        episodes, _ = self._all_episodes_pg()
+        ep = next((e for e in episodes if int(incident_id) in e["member_incident_ids"]), None)
+        if not ep:
+            raise KeyError(f"Incident {incident_id} not found")
+        member_ids = ep["member_incident_ids"]
+        next_life = "RESOLVED" if review_label in {"CONFIRMED", "FALSE_POSITIVE"} else "ACKNOWLEDGED"
+
         with self._connect() as conn:
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
-                cur.execute("SELECT incident_id FROM public.runtime_anomalies WHERE incident_id = %s", (incident_id,))
-                if not cur.fetchone():
-                    raise KeyError(f"Incident {incident_id} not found")
+                # Record one review on the representative incident_id (with episode note)
                 cur.execute(
                     "INSERT INTO public.runtime_anomaly_reviews (incident_id, review_label, reviewer, rationale) VALUES (%s, %s, %s, %s)",
-                    (incident_id, review_label, reviewer, rationale),
+                    (ep["incident_id"], review_label, reviewer, rationale),
                 )
+                # Propagate verdict across ALL member anomaly buckets in this episode!
                 cur.execute(
-                    "UPDATE public.runtime_anomalies SET review_label = %s, updated_at = now() WHERE incident_id = %s RETURNING *",
-                    (review_label, incident_id),
+                    "UPDATE public.runtime_anomalies SET review_label = %s, updated_at = now() WHERE incident_id = ANY(%s) RETURNING *",
+                    (review_label, member_ids),
                 )
-                updated = _clean_row(cur.fetchone())
+                updated_rows = [_clean_row(r) for r in cur.fetchall()]
+                cur.execute(
+                    """
+                    INSERT INTO public.incident_episode_state
+                        (episode_key, lifecycle_status, assigned_to, acknowledged_at, resolved_at, updated_at)
+                    VALUES (%s, %s, %s, now(), CASE WHEN %s = 'RESOLVED' THEN now() ELSE NULL END, now())
+                    ON CONFLICT (episode_key) DO UPDATE SET
+                        lifecycle_status = EXCLUDED.lifecycle_status,
+                        assigned_to = COALESCE(EXCLUDED.assigned_to, incident_episode_state.assigned_to),
+                        acknowledged_at = COALESCE(incident_episode_state.acknowledged_at, now()),
+                        resolved_at = CASE WHEN EXCLUDED.lifecycle_status = 'RESOLVED' THEN now() ELSE incident_episode_state.resolved_at END,
+                        updated_at = now()
+                    """,
+                    (ep["episode_key"], next_life, reviewer[:100], next_life),
+                )
                 # Mirror review into canonical 007 tables (detection_incidents + detection_reviews)
-                inc_key = str(updated.get("incident_key") or "")[:150]
-                if inc_key:
+                for urow in updated_rows:
+                    inc_key = str(urow.get("incident_key") or "")[:150]
+                    if not inc_key:
+                        continue
                     cur.execute(
                         "UPDATE public.detection_incidents SET review_label = %s, updated_at = now() WHERE incident_key = %s RETURNING incident_id",
                         (review_label, inc_key),
@@ -1287,7 +1432,7 @@ class PostgresRuntimeAdapter:
                             """,
                             (
                                 det_row["incident_id"],
-                                str(updated.get("detector_name") or "")[:200],
+                                str(urow.get("detector_name") or "")[:200],
                                 review_label,
                                 reviewer[:150],
                                 rationale,
@@ -1295,7 +1440,7 @@ class PostgresRuntimeAdapter:
                             ),
                         )
             conn.commit()
-        return updated
+        return self.incident_detail(ep["incident_id"])
 
     # ------------------------------------------------------------------
     # ML, Drift, Governance, Data Quality & System Health (PostgreSQL)

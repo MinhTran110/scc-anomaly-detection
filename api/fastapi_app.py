@@ -100,6 +100,12 @@ class ReviewRequest(BaseModel):
     rationale: str = Field(default="", max_length=500)
 
 
+class IncidentLifecycleRequest(BaseModel):
+    action: Literal["ACKNOWLEDGE", "RESOLVE", "REOPEN"]
+    actor: str = Field(default="noc_operator", min_length=1, max_length=100)
+    note: str = Field(default="", max_length=500)
+
+
 class SimulateRequest(BaseModel):
     scenario: Literal["normal", "sip_503_outage", "stuck_bot", "traffic_drop", "campaign_shift_h14"] = "normal"
     outage_carrier: Literal["VIETTEL", "VNPT", "MOBIFONE"] = "VIETTEL"
@@ -442,10 +448,16 @@ def log_detail(call_id: int):
 def list_incidents(
     severity: str | None = Query(default=None),
     review_label: str | None = Query(default=None),
+    lifecycle_status: str | None = Query(default=None),
     limit: int = Query(default=100, ge=1, le=500),
 ):
     return envelope(
-        get_runtime().list_incidents(severity=severity, review_label=review_label, limit=limit),
+        get_runtime().list_incidents(
+            severity=severity,
+            review_label=review_label,
+            lifecycle_status=lifecycle_status,
+            limit=limit,
+        ),
         source="detection_incidents",
     )
 
@@ -456,6 +468,22 @@ def incident_detail(incident_id: int):
         return envelope(get_runtime().incident_detail(incident_id), source="detection_incidents")
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.post("/api/v1/incidents/{incident_id}/lifecycle")
+def incident_lifecycle(incident_id: int, body: IncidentLifecycleRequest):
+    try:
+        updated = get_runtime().update_incident_lifecycle(
+            incident_id,
+            action=body.action,
+            actor=body.actor,
+            note=body.note,
+        )
+        return envelope(updated, source="incident_episode_state")
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.post("/api/v1/incidents/{incident_id}/review")
