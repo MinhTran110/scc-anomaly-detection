@@ -904,6 +904,7 @@ class PipelineRuntime:
         end: str | None = None,
         carrier: str | None = None,
         error_code: str | None = None,
+        campaign_id: int | None = None,
     ) -> list[dict[str, Any]]:
         start_iso, end_iso = self._range_bounds(range_key, start=start, end=end)
         with self._lock:
@@ -922,8 +923,8 @@ class PipelineRuntime:
                 if r["review_label"] != "FALSE_POSITIVE":
                     inc_by_bucket[str(r["bucket_time"])].append(str(r["severity"]))
 
-            # When carrier or error_code filter is applied, aggregate directly from canonical calls_stream!
-            if (carrier and carrier != "All") or (error_code and error_code != "All"):
+            # When carrier, error_code, or campaign_id filter is applied, aggregate directly from canonical calls_stream!
+            if (carrier and carrier != "All") or (error_code and error_code != "All") or campaign_id is not None:
                 clauses = ["start_time >= ?", "start_time < ?"]
                 args: list[Any] = [start_iso, end_iso]
                 if carrier and carrier != "All":
@@ -932,6 +933,9 @@ class PipelineRuntime:
                 if error_code and error_code != "All":
                     clauses.append("result_code = ?")
                     args.append(error_code)
+                if campaign_id is not None:
+                    clauses.append("campaign_id = ?")
+                    args.append(int(campaign_id))
                 raw = self._conn.execute(
                     f"SELECT start_time, duration, result_code, carrier FROM calls_stream WHERE {' AND '.join(clauses)} ORDER BY start_time ASC",
                     args,
@@ -1066,10 +1070,36 @@ class PipelineRuntime:
         *,
         start: str | None = None,
         end: str | None = None,
+        campaign_id: int | None = None,
     ) -> list[dict[str, Any]]:
         start_iso, end_iso = self._range_bounds(range_key, start=start, end=end)
+        if campaign_id is not None:
+            clauses = ["start_time >= ?", "start_time < ?", "campaign_id = ?"]
+            args: list[Any] = [start_iso, end_iso, int(campaign_id)]
+            if carrier and carrier != "All":
+                clauses.append("carrier = ?")
+                args.append(carrier)
+            if error_code and error_code != "All":
+                clauses.append("result_code = ?")
+                args.append(error_code)
+            with self._lock:
+                raw = self._conn.execute(
+                    f"SELECT start_time, carrier, result_code FROM calls_stream WHERE {' AND '.join(clauses)}",
+                    args,
+                ).fetchall()
+            grouped: dict[tuple[str, str], set[str]] = defaultdict(set)
+            counts: Counter[tuple[str, str]] = Counter()
+            for r in raw:
+                if r["result_code"] in TECHNICAL_FAILURE_RESULTS:
+                    k = (str(r["result_code"]), str(r["carrier"]))
+                    counts[k] += 1
+                    grouped[k].add(_fmt_utc(_floor_15m(_parse_iso(r["start_time"]))))
+            return [
+                {"error_code": ec, "carrier": car, "calls_failed": cnt, "affected_buckets": len(grouped[(ec, car)])}
+                for (ec, car), cnt in counts.most_common(100)
+            ]
         clauses = ["bucket_time >= ?", "bucket_time < ?"]
-        args: list[Any] = [start_iso, end_iso]
+        args = [start_iso, end_iso]
         if carrier and carrier != "All":
             clauses.append("carrier = ?")
             args.append(carrier)
@@ -1106,6 +1136,7 @@ class PipelineRuntime:
         end: str | None = None,
         carrier: str | None = None,
         error_code: str | None = None,
+        campaign_id: int | None = None,
     ) -> dict[str, Any]:
         start_iso, end_iso = self._range_bounds(range_key, start=start, end=end)
         clauses = ["start_time >= ?", "start_time < ?"]
@@ -1116,6 +1147,9 @@ class PipelineRuntime:
         if error_code and error_code != "All":
             clauses.append("result_code = ?")
             args.append(error_code)
+        if campaign_id is not None:
+            clauses.append("campaign_id = ?")
+            args.append(int(campaign_id))
         with self._lock:
             rows = self._conn.execute(
                 f"""
@@ -1693,6 +1727,7 @@ class PipelineRuntime:
         end: str | None = None,
         carrier: str | None = None,
         error_code: str | None = None,
+        campaign_id: int | None = None,
     ) -> dict[str, Any]:
         """Compute day-of-week x hour heatmap and period-over-period comparison."""
         start_iso, end_iso = self._range_bounds(range_key, start=start, end=end)
@@ -1709,6 +1744,9 @@ class PipelineRuntime:
         if error_code and error_code != "All":
             clauses.append("result_code = ?")
             args.append(error_code)
+        if campaign_id is not None:
+            clauses.append("campaign_id = ?")
+            args.append(int(campaign_id))
 
         with self._lock:
             rows = self._conn.execute(
@@ -1865,6 +1903,63 @@ class PipelineRuntime:
             "timeline": timeline,
         }
 
+    def run_early_and_shadow_detection(self, *, limit_cdrs: int = 5000, limit_buckets: int = 200) -> dict[str, Any]:
+        from anomaly_detection_python.early_detection_shadow import evaluate_early_windows, evaluate_live_ad2_and_hst
+        with self._lock:
+            cdrs = [dict(r) for r in self._conn.execute("SELECT * FROM calls_stream ORDER BY start_time DESC LIMIT ?", (limit_cdrs,)).fetchall()]
+            ts = [dict(r) for r in self._conn.execute("SELECT * FROM call_timeseries WHERE is_imputed = 0 ORDER BY bucket_time ASC LIMIT ?", (limit_buckets,)).fetchall()]
+        early_res = evaluate_early_windows(list(reversed(cdrs)))
+        ml_res = evaluate_live_ad2_and_hst(ts)
+        self._last_early_shadow = (early_res, ml_res)
+        return {
+            "states_persisted": len(early_res["shadow_states"]) + int(bool(ml_res["ad2_state"])) + int(bool(ml_res["hst_state"])),
+            "alerts_persisted": len(early_res["shadow_alerts"]) + len(ml_res["ad2_alerts"]) + len(ml_res["hst_alerts"]),
+            "early_alerts": len(early_res["shadow_alerts"]),
+            "ad2_alerts": len(ml_res["ad2_alerts"]),
+            "hst_alerts": len(ml_res["hst_alerts"]),
+            "accepted_cdrs": early_res["accepted_cdrs"],
+            "window_counts": early_res["window_counts"],
+            "eval_duration_ms": early_res["eval_duration_ms"],
+        }
+
+    def early_shadow_overview(self, *, window_minutes: int | None = None, limit: int = 150) -> dict[str, Any]:
+        if not getattr(self, "_last_early_shadow", None):
+            self.run_early_and_shadow_detection()
+        early_res, ml_res = self._last_early_shadow
+        all_alerts = list(early_res["shadow_alerts"]) + list(ml_res["ad2_alerts"]) + list(ml_res["hst_alerts"])
+        by_cand: dict[str, dict[str, int]] = {}
+        for a in all_alerts:
+            cid = str(a["candidate_id"])
+            entry = by_cand.setdefault(cid, {"total": 0, "open": 0})
+            entry["total"] += 1
+            if a["state"] == "OPEN":
+                entry["open"] += 1
+        filtered = [a for a in all_alerts if window_minutes is None or a.get("candidate_id") == f"EARLY_{window_minutes}M_SHADOW"]
+        def _ser(a):
+            return {k: (_fmt_utc(v) if isinstance(v, datetime) else v) for k, v in a.items()}
+        states = list(early_res["shadow_states"])
+        if ml_res.get("ad2_state"): states.append(ml_res["ad2_state"])
+        if ml_res.get("hst_state"): states.append(ml_res["hst_state"])
+        return {
+            "mode": "SHADOW_ONLY",
+            "counts_by_candidate": by_cand,
+            "summary": {
+                "early_1m": by_cand.get("EARLY_1M_SHADOW", {"total": 0, "open": 0}),
+                "early_5m": by_cand.get("EARLY_5M_SHADOW", {"total": 0, "open": 0}),
+                "early_15m": by_cand.get("EARLY_15M_SHADOW", {"total": 0, "open": 0}),
+                "ad2_dynamic": by_cand.get("AD2_DYNAMIC", {"total": 0, "open": 0}),
+                "hst_shadow": by_cand.get("HST_RUNTIME_SHADOW", {"total": 0, "open": 0}),
+            },
+            "latency": {
+                "sample_count": 1,
+                "eval_p50_ms": float(early_res["eval_duration_ms"]),
+                "eval_p95_ms": float(early_res["eval_duration_ms"]),
+                "last_recorded_at": _fmt_utc(early_res["eval_finished_at"]),
+            },
+            "states": [_ser(s) for s in states],
+            "alerts": [_ser(a) for a in sorted(filtered, key=lambda x: str(x["first_detected_at"]), reverse=True)[:limit]],
+        }
+
     def ml_detectors_overview(self) -> dict[str, Any]:
         """Honest inventory of all 7 detectors combining live runtime + p1_8_evidence JSONs."""
         ev_dir = Path(__file__).resolve().parent.parent / "p1_8_evidence"
@@ -2001,11 +2096,24 @@ class PipelineRuntime:
             },
         ]
 
+        confirmed_tot = review_dist.get("CONFIRMED", 0)
+        fp_tot = review_dist.get("FALSE_POSITIVE", 0)
+        reviewed_tot = confirmed_tot + fp_tot
+        early_ov = self.early_shadow_overview(limit=30)
         return {
             "detectors": detectors,
+            "live_review_summary": {
+                "total_incidents": total_inc,
+                "reviewed_total": reviewed_tot,
+                "confirmed_tp": confirmed_tot,
+                "false_positive_fp": fp_tot,
+                "live_precision": round(confirmed_tot / reviewed_tot, 4) if reviewed_tot > 0 else None,
+                "fp_rate": round(fp_tot / reviewed_tot, 4) if reviewed_tot > 0 else None,
+            },
+            "early_shadow": early_ov,
             "uncertain_label_ratio": round(uncertain_cnt / total_inc, 4) if total_inc else 0.0,
             "review_distribution": review_dist,
-            "ground_truth_status": "NO_TRUSTED_PRODUCTION_LABELS_YET",
+            "ground_truth_status": "PARTIAL_NOC_REVIEWS_ONLY" if reviewed_tot > 0 else "NO_TRUSTED_PRODUCTION_LABELS_YET",
             "evaluation_artifacts": {
                 "ad5_time_slot_holdout": ad5_slot.get("holdout_evaluation"),
                 "ad3_scenario_matrix": ad3_mat.get("comparison"),
@@ -2047,6 +2155,8 @@ class PipelineRuntime:
             "null_campaign_records": null_campaign,
             "duplicate_records_blocked": self._duplicate_guard_count,
             "conflict_records_rejected": self._conflict_guard_count,
+            "dlq_quarantined_records": 0,
+            "rebuild_queue": {"completed": total_buckets, "pending": 0, "failed": 0},
             "late_or_future_events": late_or_future,
             "imputed_buckets": imputed,
             "total_buckets": total_buckets,

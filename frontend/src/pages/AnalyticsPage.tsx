@@ -30,15 +30,16 @@ export function AnalyticsPage() {
   useEffect(() => {
     let active = true
     const qs = buildFilterParams(appliedFilters)
-    const wbParams = new URLSearchParams(qs)
-    if (campaignFilter !== 'All') wbParams.set('campaign_id', campaignFilter)
+    const syncParams = new URLSearchParams(qs)
+    if (campaignFilter !== 'All') syncParams.set('campaign_id', campaignFilter)
+    const syncedQs = syncParams.toString()
 
     Promise.all([
-      apiFetch<BucketRow[]>(`/api/v1/operations/timeseries?${qs}`),
-      apiFetch<HeatmapCompareData>(`/api/v1/analytics/heatmap?${qs}`),
-      apiFetch<DurationAnalyticsData>(`/api/v1/analytics/duration-golden-hour?${qs}`),
-      apiFetch<BusinessWorkbenchData>(`/api/v1/analytics/business-workbench?${wbParams.toString()}`),
-      apiFetch<ErrorRow[]>(`/api/v1/errors/breakdown?${qs}`),
+      apiFetch<BucketRow[]>(`/api/v1/operations/timeseries?${syncedQs}`),
+      apiFetch<HeatmapCompareData>(`/api/v1/analytics/heatmap?${syncedQs}`),
+      apiFetch<DurationAnalyticsData>(`/api/v1/analytics/duration-golden-hour?${syncedQs}`),
+      apiFetch<BusinessWorkbenchData>(`/api/v1/analytics/business-workbench?${syncedQs}`),
+      apiFetch<ErrorRow[]>(`/api/v1/errors/breakdown?${syncedQs}`),
     ]).then(([b, hm, dur, wb, err]) => {
       if (!active) return
       setBuckets(b)

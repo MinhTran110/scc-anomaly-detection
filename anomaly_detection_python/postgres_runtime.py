@@ -387,6 +387,7 @@ class PostgresRuntimeAdapter:
         end: str | None = None,
         carrier: str | None = None,
         error_code: str | None = None,
+        campaign_id: int | None = None,
     ) -> dict[str, Any]:
         start_dt, end_dt = self._range_bounds(range_key, start=start, end=end)
         clauses = ["start_time >= %s", "start_time < %s"]
@@ -397,6 +398,9 @@ class PostgresRuntimeAdapter:
         if error_code and error_code != "All":
             clauses.append("result_code = %s")
             args.append(error_code)
+        if campaign_id is not None:
+            clauses.append("campaign_id = %s")
+            args.append(int(campaign_id))
 
         inc_clauses = ["bucket_time >= %s", "bucket_time < %s", "review_label != 'FALSE_POSITIVE'"]
         inc_args: list[Any] = [start_dt, end_dt]
@@ -477,6 +481,7 @@ class PostgresRuntimeAdapter:
         end: str | None = None,
         carrier: str | None = None,
         error_code: str | None = None,
+        campaign_id: int | None = None,
     ) -> list[dict[str, Any]]:
         start_dt, end_dt = self._range_bounds(range_key, start=start, end=end)
         with self._connect() as conn:
@@ -492,7 +497,7 @@ class PostgresRuntimeAdapter:
                     if r["review_label"] != "FALSE_POSITIVE":
                         inc_by_bucket[_fmt_utc(r["bucket_time"])].append(str(r["severity"]))
 
-                if (carrier and carrier != "All") or (error_code and error_code != "All"):
+                if (carrier and carrier != "All") or (error_code and error_code != "All") or campaign_id is not None:
                     clauses = ["start_time >= %s", "start_time < %s"]
                     args: list[Any] = [start_dt, end_dt]
                     if carrier and carrier != "All":
@@ -501,6 +506,9 @@ class PostgresRuntimeAdapter:
                     if error_code and error_code != "All":
                         clauses.append("result_code = %s")
                         args.append(error_code)
+                    if campaign_id is not None:
+                        clauses.append("campaign_id = %s")
+                        args.append(int(campaign_id))
                     cur.execute(
                         f"""
                         SELECT date_trunc('hour', start_time) + floor(extract(minute FROM start_time)/15)*interval '15 min' AS bucket_time,
@@ -618,18 +626,41 @@ class PostgresRuntimeAdapter:
         *,
         start: str | None = None,
         end: str | None = None,
+        campaign_id: int | None = None,
     ) -> list[dict[str, Any]]:
         start_dt, end_dt = self._range_bounds(range_key, start=start, end=end)
-        clauses = ["bucket_time >= %s", "bucket_time < %s"]
-        args: list[Any] = [start_dt, end_dt]
-        if carrier and carrier != "All":
-            clauses.append("carrier = %s")
-            args.append(carrier)
-        if error_code and error_code != "All":
-            clauses.append("error_code = %s")
-            args.append(error_code)
         with self._connect() as conn:
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                if campaign_id is not None:
+                    clauses = ["start_time >= %s", "start_time < %s", "campaign_id = %s", "result_code = ANY(%s)"]
+                    args: list[Any] = [start_dt, end_dt, int(campaign_id), list(TECHNICAL_FAILURE_RESULTS)]
+                    if carrier and carrier != "All":
+                        clauses.append("carrier = %s")
+                        args.append(carrier)
+                    if error_code and error_code != "All":
+                        clauses.append("result_code = %s")
+                        args.append(error_code)
+                    cur.execute(
+                        f"""
+                        SELECT result_code AS error_code,
+                               COALESCE(NULLIF(trim(carrier), ''), 'UNKNOWN') AS carrier,
+                               COUNT(*)::int AS calls_failed,
+                               COUNT(DISTINCT date_trunc('hour', start_time) + floor(extract(minute FROM start_time)/15)*interval '15 min')::int AS affected_buckets
+                        FROM public.calls_stream
+                        WHERE {' AND '.join(clauses)}
+                        GROUP BY 1, 2 ORDER BY calls_failed DESC LIMIT 100
+                        """,
+                        args,
+                    )
+                    return [dict(r) for r in cur.fetchall()]
+                clauses = ["bucket_time >= %s", "bucket_time < %s"]
+                args = [start_dt, end_dt]
+                if carrier and carrier != "All":
+                    clauses.append("carrier = %s")
+                    args.append(carrier)
+                if error_code and error_code != "All":
+                    clauses.append("error_code = %s")
+                    args.append(error_code)
                 cur.execute(
                     f"""
                     SELECT error_code, carrier, SUM(calls_failed)::int AS calls_failed, COUNT(DISTINCT bucket_time)::int AS affected_buckets
@@ -656,6 +687,7 @@ class PostgresRuntimeAdapter:
         end: str | None = None,
         carrier: str | None = None,
         error_code: str | None = None,
+        campaign_id: int | None = None,
     ) -> dict[str, Any]:
         start_dt, end_dt = self._range_bounds(range_key, start=start, end=end)
         clauses = ["start_time >= %s", "start_time < %s"]
@@ -666,6 +698,9 @@ class PostgresRuntimeAdapter:
         if error_code and error_code != "All":
             clauses.append("result_code = %s")
             args.append(error_code)
+        if campaign_id is not None:
+            clauses.append("campaign_id = %s")
+            args.append(int(campaign_id))
         with self._connect() as conn:
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
                 cur.execute(
@@ -720,6 +755,7 @@ class PostgresRuntimeAdapter:
         end: str | None = None,
         carrier: str | None = None,
         error_code: str | None = None,
+        campaign_id: int | None = None,
     ) -> dict[str, Any]:
         start_dt, end_dt = self._range_bounds(range_key, start=start, end=end)
         span = end_dt - start_dt
@@ -733,6 +769,9 @@ class PostgresRuntimeAdapter:
         if error_code and error_code != "All":
             clauses.append("result_code = %s")
             args.append(error_code)
+        if campaign_id is not None:
+            clauses.append("campaign_id = %s")
+            args.append(int(campaign_id))
 
         with self._connect() as conn:
             with conn.cursor() as cur:
@@ -759,8 +798,8 @@ class PostgresRuntimeAdapter:
                 vol_cells.append([h_idx, d_idx, tot])
                 err_cells.append([h_idx, d_idx, round(100.0 * err / tot, 2) if tot else 0.0])
 
-        cur_s = self.summary(range_key, start=_fmt_utc(start_dt), end=_fmt_utc(end_dt), carrier=carrier, error_code=error_code)
-        prev_s = self.summary(range_key, start=_fmt_utc(prev_start_dt), end=_fmt_utc(start_dt), carrier=carrier, error_code=error_code)
+        cur_s = self.summary(range_key, start=_fmt_utc(start_dt), end=_fmt_utc(end_dt), carrier=carrier, error_code=error_code, campaign_id=campaign_id)
+        prev_s = self.summary(range_key, start=_fmt_utc(prev_start_dt), end=_fmt_utc(start_dt), carrier=carrier, error_code=error_code, campaign_id=campaign_id)
 
         def pct_delta(c: float, p: float) -> float | None:
             return None if p == 0 else round(((c - p) / p) * 100.0, 2)
@@ -1442,6 +1481,149 @@ class PostgresRuntimeAdapter:
             conn.commit()
         return {"status": "OK", "action": action, "active_version": active_ver}
 
+    def run_early_and_shadow_detection(self, *, limit_cdrs: int = 12000, limit_buckets: int = 300) -> dict[str, Any]:
+        """Run live 1m/5m/15m Early Shadow Detection + AD2 Dynamic + HST Shadow and persist to PG 008 tables."""
+        try:
+            from anomaly_detection_python.early_detection_shadow import (
+                evaluate_early_windows,
+                evaluate_live_ad2_and_hst,
+                persist_shadow_observations_pg,
+            )
+        except ImportError:
+            from early_detection_shadow import (
+                evaluate_early_windows,
+                evaluate_live_ad2_and_hst,
+                persist_shadow_observations_pg,
+            )
+
+        with self._connect() as conn:
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute(
+                    """
+                    SELECT call_id, start_time, end_time, duration, result_code, carrier, employee_id, campaign_id
+                    FROM public.calls_stream
+                    WHERE start_time IS NOT NULL
+                    ORDER BY start_time DESC, call_id DESC
+                    LIMIT %s
+                    """,
+                    (limit_cdrs,),
+                )
+                raw_cdrs = list(reversed(cur.fetchall()))
+                cur.execute(
+                    """
+                    SELECT bucket_time, calls_total, calls_connected, calls_failed, avg_duration, is_imputed
+                    FROM public.call_timeseries
+                    WHERE is_imputed = false
+                    ORDER BY bucket_time ASC
+                    LIMIT %s
+                    """,
+                    (limit_buckets,),
+                )
+                ts_rows = cur.fetchall()
+
+            early_res = evaluate_early_windows(raw_cdrs)
+            shadow_ml_res = evaluate_live_ad2_and_hst(ts_rows)
+            latest_evt = raw_cdrs[-1]["start_time"] if raw_cdrs else None
+            persisted = persist_shadow_observations_pg(
+                conn,
+                early_result=early_res,
+                shadow_ml_result=shadow_ml_res,
+                latest_event_time=latest_evt,
+            )
+        return {
+            **persisted,
+            "accepted_cdrs": early_res["accepted_cdrs"],
+            "window_counts": early_res["window_counts"],
+            "eval_duration_ms": early_res["eval_duration_ms"],
+        }
+
+    def early_shadow_overview(self, *, window_minutes: int | None = None, limit: int = 150) -> dict[str, Any]:
+        """Read live 1m/5m/15m early shadow states, alerts, and E2E latency from PG 008 tables."""
+        with self._connect() as conn:
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute("SELECT COUNT(*)::int AS cnt FROM public.detection_shadow_state")
+                has_states = int(cur.fetchone()["cnt"])
+            if has_states == 0:
+                # Bootstrap once from existing PostgreSQL data so shadow tables are never empty
+                try:
+                    self.run_early_and_shadow_detection()
+                except Exception:
+                    pass
+
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute(
+                    """
+                    SELECT candidate_id, COUNT(*)::int AS total,
+                           COUNT(*) FILTER (WHERE state = 'OPEN')::int AS open_cnt
+                    FROM public.detection_shadow_alerts
+                    GROUP BY candidate_id
+                    """
+                )
+                by_cand = {str(r["candidate_id"]): {"total": int(r["total"]), "open": int(r["open_cnt"])} for r in cur.fetchall()}
+
+                clauses = []
+                args: list[Any] = []
+                if window_minutes in (1, 5, 15):
+                    clauses.append("candidate_id = %s")
+                    args.append(f"EARLY_{window_minutes}M_SHADOW")
+                where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+                cur.execute(
+                    f"""
+                    SELECT alert_key, entity_type, entity_id, metric, error_signature, candidate_id,
+                           state, first_detected_at, last_observed_at, recovered_at
+                    FROM public.detection_shadow_alerts
+                    {where_sql}
+                    ORDER BY first_detected_at DESC
+                    LIMIT %s
+                    """,
+                    [*args, min(max(int(limit), 1), 500)],
+                )
+                alerts = [_clean_row(r) for r in cur.fetchall()]
+
+                cur.execute(
+                    """
+                    SELECT state_key, entity_type, entity_id, metric, evaluation_version,
+                           last_evaluation_id, state, persistence_streak, recovery_streak,
+                           bucket_time, updated_at
+                    FROM public.detection_shadow_state
+                    ORDER BY updated_at DESC, state_key ASC
+                    LIMIT 100
+                    """
+                )
+                states = [_clean_row(r) for r in cur.fetchall()]
+
+                cur.execute(
+                    """
+                    SELECT COUNT(*)::int AS sample_count,
+                           COALESCE(ROUND((PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY EXTRACT(EPOCH FROM (detection_evaluation_at - processed_at)) * 1000.0))::numeric, 2), 0.0) AS eval_p50_ms,
+                           COALESCE(ROUND((PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY EXTRACT(EPOCH FROM (detection_evaluation_at - processed_at)) * 1000.0))::numeric, 2), 0.0) AS eval_p95_ms,
+                           MAX(recorded_at) AS last_recorded_at
+                    FROM public.detection_latency_samples
+                    WHERE detection_evaluation_at IS NOT NULL AND processed_at IS NOT NULL
+                    """
+                )
+                lat_row = cur.fetchone()
+
+        return {
+            "mode": "SHADOW_ONLY",
+            "counts_by_candidate": by_cand,
+            "summary": {
+                "early_1m": by_cand.get("EARLY_1M_SHADOW", {"total": 0, "open": 0}),
+                "early_5m": by_cand.get("EARLY_5M_SHADOW", {"total": 0, "open": 0}),
+                "early_15m": by_cand.get("EARLY_15M_SHADOW", {"total": 0, "open": 0}),
+                "ad2_dynamic": by_cand.get("AD2_DYNAMIC", {"total": 0, "open": 0}),
+                "hst_shadow": by_cand.get("HST_RUNTIME_SHADOW", {"total": 0, "open": 0}),
+            },
+            "latency": {
+                "sample_count": int(lat_row["sample_count"] or 0),
+                "eval_p50_ms": float(lat_row["eval_p50_ms"] or 0.0),
+                "eval_p95_ms": float(lat_row["eval_p95_ms"] or 0.0),
+                "last_recorded_at": _fmt_utc(lat_row["last_recorded_at"]) if lat_row["last_recorded_at"] else None,
+            },
+            "states": states,
+            "alerts": alerts,
+        }
+
     def ml_detectors_overview(self) -> dict[str, Any]:
         ev_dir = Path(__file__).resolve().parent.parent / "p1_8_evidence"
         def _load(name: str):
@@ -1452,6 +1634,7 @@ class PostgresRuntimeAdapter:
         comp = _load("comparative_detection_audit.json") or {}
         ad3_mat = _load("ad3_scenario_matrix.json") or {}
         ad5_slot = _load("ad5_time_slot_adaptation_eval.json") or {}
+        early_ov = self.early_shadow_overview(limit=30)
 
         with self._connect() as conn:
             with conn.cursor() as cur:
@@ -1459,11 +1642,41 @@ class PostgresRuntimeAdapter:
                 det_counts = {str(r[0]): int(r[1]) for r in cur.fetchall()}
                 cur.execute("SELECT review_label, COUNT(*)::int FROM public.runtime_anomalies GROUP BY review_label")
                 review_dist = {str(r[0]): int(r[1]) for r in cur.fetchall()}
+                cur.execute(
+                    """
+                    SELECT CASE
+                               WHEN detector_name LIKE 'P1_4_%%' THEN 'P1_4_STATIC'
+                               WHEN detector_name LIKE 'ML_%%' THEN 'ML_ENGINE_FULL'
+                               ELSE detector_name
+                           END AS fam,
+                           COUNT(*) FILTER (WHERE review_label = 'CONFIRMED')::int AS tp,
+                           COUNT(*) FILTER (WHERE review_label = 'FALSE_POSITIVE')::int AS fp,
+                           COUNT(*) FILTER (WHERE review_label IN ('CONFIRMED', 'FALSE_POSITIVE'))::int AS reviewed
+                    FROM public.runtime_anomalies
+                    GROUP BY 1
+                    """
+                )
+                live_by_fam = {
+                    str(r[0]): {
+                        "confirmed_tp": int(r[1]),
+                        "false_positive_fp": int(r[2]),
+                        "reviewed": int(r[3]),
+                        "live_precision": round(int(r[1]) / int(r[3]), 4) if int(r[3]) > 0 else None,
+                    }
+                    for r in cur.fetchall()
+                }
 
         total_inc = sum(review_dist.values())
         uncertain_cnt = review_dist.get("UNREVIEWED", 0) + review_dist.get("INCONCLUSIVE", 0)
+        confirmed_tot = review_dist.get("CONFIRMED", 0)
+        fp_tot = review_dist.get("FALSE_POSITIVE", 0)
+        reviewed_tot = confirmed_tot + fp_tot
+
         p14_vol = sum(cnt for name, cnt in det_counts.items() if name.startswith("P1_4_"))
         ml_vol = sum(cnt for name, cnt in det_counts.items() if name.startswith("ML_"))
+        ad2_vol = int(early_ov["summary"]["ad2_dynamic"]["total"])
+        hst_vol = int(early_ov["summary"]["hst_shadow"]["total"])
+        early_vol = int(early_ov["summary"]["early_1m"]["total"]) + int(early_ov["summary"]["early_5m"]["total"])
         gov = self.adaptation_governance()
         drifted_slots = sum(1 for d in gov["slot_decisions"] if d["has_drift"])
         comp_paths = comp.get("comparison", {}).get("paths", {})
@@ -1473,17 +1686,27 @@ class PostgresRuntimeAdapter:
 
         return {
             "detectors": [
-                {"name": "P1_4_STATIC", "role": "OFFICIAL_BASELINE", "mode": "OFFICIAL_ACTIVE", "status": "ACTIVE", "detection_volume": p14_vol, "label_source": "SYNTHETIC_SCENARIO_MATRIX (no trusted prod ground truth)", "metrics": {k: ad3_static.get(k) for k in ("precision", "recall", "f1", "tp", "fp", "fn", "tn", "coverage")}},
-                {"name": "AD2_DYNAMIC", "role": "SHADOW_ADAPTIVE", "mode": "SHADOW_ONLY", "status": "EVALUATED_OFFLINE", "detection_volume": 0, "label_source": "SYNTHETIC_SCENARIO_MATRIX", "metrics": {k: ad3_dyn.get(k) for k in ("precision", "recall", "f1", "tp", "fp", "fn", "tn", "coverage")}},
-                {"name": "ML_IF_ONLY", "role": "SHADOW_ML", "mode": "SHADOW_ONLY", "status": "READY" if self._ml_engine.is_ready else "ARTIFACT_MISSING", "detection_volume": ml_vol, "label_source": "PROTOCOL_FIXTURE_ONLY (2 rows; not prod accuracy)", "metrics": comp_paths.get("ml_if_only")},
-                {"name": "ML_ENGINE_FULL", "role": "SHADOW_ML", "mode": "SHADOW_ONLY", "status": "READY" if self._ml_engine.is_ready else "ARTIFACT_MISSING", "detection_volume": ml_vol, "label_source": "PROTOCOL_FIXTURE_ONLY (2 rows; not prod accuracy)", "metrics": comp_paths.get("ml_engine_full")},
-                {"name": "HST_RUNTIME_SHADOW", "role": "SHADOW_STREAMING_ML", "mode": "SHADOW_ONLY", "status": "OFFLINE_RESEARCH", "detection_volume": 0, "label_source": "OFFLINE_PREQUENTIAL (7,976 SQL rows unlabeled + protocol fixture)", "metrics": comp_paths.get("hst")},
-                {"name": "ADWIN_DRIFT", "role": "CONCEPT_DRIFT", "mode": "SHADOW_ONLY", "status": "ACTIVE_SHADOW", "detection_volume": drifted_slots, "label_source": "DRIFT_SIGNAL_ONLY (not an anomaly classifier)", "metrics": None},
-                {"name": "LEARNING_CONTROLLER", "role": "ADAPTATION_ORCHESTRATOR", "mode": "SHADOW_ONLY", "status": "ACTIVE_SHADOW", "detection_volume": 1 if gov["shadow_candidate"] else 0, "label_source": "CONTROLLED_HOLDOUT_SIMULATION (ad5.time_slot_adaptation.v1)", "metrics": {k: ad5_hold.get(k) for k in ("precision", "recall", "f1", "tp", "fp", "fn", "tn")} if ad5_hold else None},
+                {"name": "P1_4_STATIC", "role": "OFFICIAL_BASELINE", "mode": "OFFICIAL_ACTIVE", "status": "ACTIVE", "detection_volume": p14_vol, "live_reviewed": live_by_fam.get("P1_4_STATIC"), "label_source": "OFFLINE: SYNTHETIC_SCENARIO_MATRIX · LIVE: NOC reviews", "metrics": {k: ad3_static.get(k) for k in ("precision", "recall", "f1", "tp", "fp", "fn", "tn", "coverage")}},
+                {"name": "EARLY_1M_5M_SHADOW", "role": "EARLY_STREAMING_SHADOW", "mode": "SHADOW_ONLY", "status": "ACTIVE_SHADOW", "detection_volume": early_vol, "live_reviewed": None, "label_source": "LIVE_EVENT_TIME (1m/5m/15m Bytewax contract -> 008 tables)", "metrics": None},
+                {"name": "AD2_DYNAMIC", "role": "SHADOW_ADAPTIVE", "mode": "SHADOW_ONLY", "status": "ACTIVE_SHADOW", "detection_volume": ad2_vol, "live_reviewed": None, "label_source": "LIVE_SHADOW (008 alerts) · OFFLINE: SYNTHETIC_SCENARIO_MATRIX", "metrics": {k: ad3_dyn.get(k) for k in ("precision", "recall", "f1", "tp", "fp", "fn", "tn", "coverage")}},
+                {"name": "ML_IF_ONLY", "role": "SHADOW_ML", "mode": "SHADOW_ONLY", "status": "READY" if self._ml_engine.is_ready else "ARTIFACT_MISSING", "detection_volume": ml_vol, "live_reviewed": live_by_fam.get("ML_ENGINE_FULL"), "label_source": "OFFLINE: PROTOCOL_FIXTURE_ONLY (not prod accuracy)", "metrics": comp_paths.get("ml_if_only")},
+                {"name": "ML_ENGINE_FULL", "role": "SHADOW_ML", "mode": "SHADOW_ONLY", "status": "READY" if self._ml_engine.is_ready else "ARTIFACT_MISSING", "detection_volume": ml_vol, "live_reviewed": live_by_fam.get("ML_ENGINE_FULL"), "label_source": "OFFLINE: PROTOCOL_FIXTURE_ONLY · LIVE: runtime_anomalies", "metrics": comp_paths.get("ml_engine_full")},
+                {"name": "HST_RUNTIME_SHADOW", "role": "SHADOW_STREAMING_ML", "mode": "SHADOW_ONLY", "status": "ACTIVE_SHADOW", "detection_volume": hst_vol, "live_reviewed": None, "label_source": "LIVE_PREQUENTIAL_SHADOW (score-then-update -> 008 alerts)", "metrics": comp_paths.get("hst")},
+                {"name": "ADWIN_DRIFT", "role": "CONCEPT_DRIFT", "mode": "SHADOW_ONLY", "status": "ACTIVE_SHADOW", "detection_volume": drifted_slots, "live_reviewed": None, "label_source": "LIVE_TIME_SLOT_DRIFT (persisted in adwin_signal_checkpoint)", "metrics": None},
+                {"name": "LEARNING_CONTROLLER", "role": "ADAPTATION_ORCHESTRATOR", "mode": "SHADOW_ONLY", "status": "ACTIVE_SHADOW", "detection_volume": 1 if gov["shadow_candidate"] else 0, "live_reviewed": None, "label_source": "CONTROLLED_HOLDOUT_SIMULATION (ad5.time_slot_adaptation.v1)", "metrics": {k: ad5_hold.get(k) for k in ("precision", "recall", "f1", "tp", "fp", "fn", "tn")} if ad5_hold else None},
             ],
+            "live_review_summary": {
+                "total_incidents": total_inc,
+                "reviewed_total": reviewed_tot,
+                "confirmed_tp": confirmed_tot,
+                "false_positive_fp": fp_tot,
+                "live_precision": round(confirmed_tot / reviewed_tot, 4) if reviewed_tot > 0 else None,
+                "fp_rate": round(fp_tot / reviewed_tot, 4) if reviewed_tot > 0 else None,
+            },
+            "early_shadow": early_ov,
             "uncertain_label_ratio": round(uncertain_cnt / total_inc, 4) if total_inc else 0.0,
             "review_distribution": review_dist,
-            "ground_truth_status": "NO_TRUSTED_PRODUCTION_LABELS_YET",
+            "ground_truth_status": "PARTIAL_NOC_REVIEWS_ONLY" if reviewed_tot > 0 else "NO_TRUSTED_PRODUCTION_LABELS_YET",
             "evaluation_artifacts": {
                 "ad5_time_slot_holdout": ad5_slot.get("holdout_evaluation"),
                 "ad3_scenario_matrix": ad3_mat.get("comparison"),
@@ -1493,6 +1716,7 @@ class PostgresRuntimeAdapter:
         }
 
     def data_quality_report(self) -> dict[str, Any]:
+        redis_probe = probe_redis_telemetry()
         with self._connect() as conn:
             with conn.cursor() as cur:
                 has_camp = self._check_campaign_col(cur)
@@ -1513,7 +1737,17 @@ class PostgresRuntimeAdapter:
                 raw_total, miss_dur, inv_dur, zero_dur, null_car, null_camp, future_cnt, latest_evt = cur.fetchone()
                 cur.execute("SELECT COUNT(*) FILTER (WHERE is_imputed)::int, COUNT(*)::int, MAX(bucket_time) FROM public.call_timeseries")
                 imputed, total_b, latest_agg = cur.fetchone()
+                cur.execute(
+                    """
+                    SELECT COUNT(*) FILTER (WHERE status = 'COMPLETED')::int,
+                           COUNT(*) FILTER (WHERE status = 'PENDING')::int,
+                           COUNT(*) FILTER (WHERE status = 'FAILED')::int
+                    FROM public.aggregate_rebuild_queue
+                    """
+                )
+                rq_done, rq_pend, rq_fail = cur.fetchone()
         reconcile = self.reconcile_raw_vs_aggregate()
+        dlq_len = int(redis_probe.get("dlq_len", 0)) if redis_probe.get("up") else 0
         latest_evt_iso = _fmt_utc(latest_evt) if latest_evt else None
         latest_agg_iso = _fmt_utc(latest_agg) if latest_agg else None
         freshness_s = round(max(0.0, (datetime.now(timezone.utc) - _parse_iso(latest_evt_iso)).total_seconds()), 1) if latest_evt_iso else None
@@ -1525,7 +1759,9 @@ class PostgresRuntimeAdapter:
             "zero_duration_records": int(zero_dur),
             "null_campaign_records": int(null_camp),
             "duplicate_records_blocked": self._duplicate_guard_count,
-            "conflict_records_rejected": self._conflict_guard_count,
+            "conflict_records_rejected": dlq_len + self._conflict_guard_count,
+            "dlq_quarantined_records": dlq_len,
+            "rebuild_queue": {"completed": int(rq_done), "pending": int(rq_pend), "failed": int(rq_fail)},
             "late_or_future_events": int(future_cnt),
             "imputed_buckets": int(imputed),
             "total_buckets": int(total_b),

@@ -289,6 +289,11 @@ class StreamConsumerWorker:
             except Exception as exc:
                 logging.warning("[Worker] Target reconciliation skipped: %s", exc)
             totals["incidents_detected"] = self.runtime.scan_and_detect_recent_buckets(limit_buckets=50)
+            try:
+                if hasattr(self.runtime, "run_early_and_shadow_detection"):
+                    self.runtime.run_early_and_shadow_detection(limit_cdrs=6000, limit_buckets=200)
+            except Exception as exc:
+                logging.warning("[Worker] Early/shadow detection skipped: %s", exc)
 
         return totals
 

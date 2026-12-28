@@ -393,6 +393,12 @@ export interface DetectorInfo {
   status: string
   detection_volume: number
   label_source: string
+  live_reviewed?: null | {
+    confirmed_tp: number
+    false_positive_fp: number
+    reviewed: number
+    live_precision: number | null
+  }
   metrics: null | {
     precision: number | null
     recall: number | null
@@ -403,6 +409,49 @@ export interface DetectorInfo {
     tn?: number
     coverage?: number
   }
+}
+
+export interface EarlyShadowOverviewData {
+  mode: string
+  counts_by_candidate: Record<string, { total: number; open: number }>
+  summary: {
+    early_1m: { total: number; open: number }
+    early_5m: { total: number; open: number }
+    early_15m: { total: number; open: number }
+    ad2_dynamic: { total: number; open: number }
+    hst_shadow: { total: number; open: number }
+  }
+  latency: {
+    sample_count: number
+    eval_p50_ms: number
+    eval_p95_ms: number
+    last_recorded_at: string | null
+  }
+  states: Array<{
+    state_key: string
+    entity_type: string
+    entity_id: string
+    metric: string
+    evaluation_version: string
+    last_evaluation_id: string
+    state: string
+    persistence_streak: number
+    recovery_streak: number
+    bucket_time: string | null
+    updated_at?: string
+  }>
+  alerts: Array<{
+    alert_key: string
+    entity_type: string
+    entity_id: string
+    metric: string
+    error_signature: string
+    candidate_id: string
+    state: string
+    first_detected_at: string
+    last_observed_at: string
+    recovered_at: string | null
+  }>
 }
 
 export interface SlotDecision {
@@ -427,6 +476,15 @@ export interface SlotDecision {
 
 export interface MLDetectorsData {
   detectors: DetectorInfo[]
+  live_review_summary?: {
+    total_incidents: number
+    reviewed_total: number
+    confirmed_tp: number
+    false_positive_fp: number
+    live_precision: number | null
+    fp_rate: number | null
+  }
+  early_shadow?: EarlyShadowOverviewData
   uncertain_label_ratio: number
   review_distribution: Record<string, number>
   ground_truth_status: string
@@ -471,6 +529,8 @@ export interface DataQualityData {
   null_campaign_records: number
   duplicate_records_blocked: number
   conflict_records_rejected: number
+  dlq_quarantined_records?: number
+  rebuild_queue?: { completed: number; pending: number; failed: number }
   late_or_future_events: number
   imputed_buckets: number
   total_buckets: number

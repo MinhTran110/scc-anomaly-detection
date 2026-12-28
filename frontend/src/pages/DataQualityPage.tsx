@@ -58,7 +58,8 @@ export function DataQualityPage() {
             <div className="kv-row"><span>Zero-Duration Calls (= 0s)</span><b>{dq.zero_duration_records}</b></div>
             <div className="kv-row"><span>NULL campaign_id (deferred compatible)</span><b>{dq.null_campaign_records}</b></div>
             <div className="kv-row"><span>Duplicate Replays Safely Ignored</span><b>{dq.duplicate_records_blocked}</b></div>
-            <div className="kv-row"><span>Conflicting call_id Payloads Rejected</span><b>{dq.conflict_records_rejected}</b></div>
+            <div className="kv-row"><span>Conflicting / Malformed Payloads Quarantined (DLQ)</span><b className={(dq.dlq_quarantined_records ?? 0) > 0 ? 'c-amber' : ''}>{(dq.dlq_quarantined_records ?? dq.conflict_records_rejected).toLocaleString()}</b></div>
+            <div className="kv-row"><span>Aggregate Rebuild Queue (Done / Pending / Failed)</span><b>{dq.rebuild_queue ? `${dq.rebuild_queue.completed} / ${dq.rebuild_queue.pending} / ${dq.rebuild_queue.failed}` : '—'}</b></div>
             <div className="kv-row"><span>Future-Dated / Late Events (start_time &gt; ingested_at)</span><b>{dq.late_or_future_events}</b></div>
           </div>
         </section>

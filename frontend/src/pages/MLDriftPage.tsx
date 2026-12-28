@@ -39,41 +39,49 @@ export function MLDriftPage() {
 
   const ad5Hold = data.evaluation_artifacts.ad5_time_slot_holdout
   const gov = data.governance
+  const liveRev = data.live_review_summary
+  const earlyLat = data.early_shadow?.latency
 
   return (
     <div>
       <div className="alert-banner warn">
-        <b>Ground Truth Disclosure:</b> <code>{data.ground_truth_status}</code>. All Precision / Recall / F1 / Confusion Matrix figures below explicitly declare whether they come from <b>SYNTHETIC</b>, <b>CONTROLLED_HOLDOUT</b>, or <b>PROTOCOL_FIXTURE</b> datasets. HST and ADWIN remain strictly <code>SHADOW_ONLY</code>.
+        <b>Live vs Offline Benchmark Separation:</b> Status <code>{data.ground_truth_status}</code>. Live runtime volume, live NOC reviewed precision, and <code>1m/5m/15m</code> + <code>AD2</code> + <code>HST</code> shadow counts come directly from PostgreSQL; offline Precision/Recall/F1 columns explicitly denote synthetic/holdout benchmarks. HST, AD2, ADWIN, and Early 1m/5m remain strictly <code>SHADOW_ONLY</code>.
       </div>
 
       <div className="kpi-grid-4">
         <div className="kpi-card">
           <div className="kpi-head"><span>Registered Detectors</span></div>
           <strong>{data.detectors.length}</strong>
-          <small className="muted">1 Official · 6 Shadow / Research</small>
+          <small className="muted">1 Official · {data.detectors.length - 1} Shadow / Adaptive</small>
         </div>
         <div className="kpi-card">
-          <div className="kpi-head"><span>Active Baseline Version</span></div>
-          <strong style={{ fontSize: 17 }}><code>{gov.active_version}</code></strong>
-          <small className="muted">Human-in-the-loop governance</small>
+          <div className="kpi-head"><span>Live NOC Precision</span></div>
+          <strong className={liveRev?.live_precision != null ? 'c-green' : 'muted'}>
+            {liveRev?.live_precision != null ? `${(liveRev.live_precision * 100).toFixed(1)}%` : 'No Reviews'}
+          </strong>
+          <small className="muted">
+            TP: {liveRev?.confirmed_tp ?? 0} · FP: {liveRev?.false_positive_fp ?? 0} · Reviewed: {liveRev?.reviewed_total ?? 0}/{liveRev?.total_incidents ?? 0}
+          </small>
         </div>
         <div className="kpi-card">
-          <div className="kpi-head"><span>Uncertain Label Ratio</span></div>
-          <strong>{(data.uncertain_label_ratio * 100).toFixed(1)}%</strong>
-          <small className="muted">UNREVIEWED + INCONCLUSIVE incidents</small>
+          <div className="kpi-head"><span>Shadow Eval Latency</span></div>
+          <strong>{earlyLat ? `${earlyLat.eval_p50_ms.toFixed(1)} ms` : '—'}</strong>
+          <small className="muted">
+            P95: {earlyLat ? `${earlyLat.eval_p95_ms.toFixed(1)} ms` : '—'} · Baseline: <code>{gov.active_version}</code>
+          </small>
         </div>
         <div className="kpi-card">
           <div className="kpi-head"><span>ADWIN Drifted Hour Slots</span></div>
           <strong className="c-amber">{gov.slot_decisions.filter((s) => s.has_drift).length} / {gov.slot_decisions.length}</strong>
-          <small className="muted">Time-slot isolated drift monitor</small>
+          <small className="muted">Uncertain ratio: {(data.uncertain_label_ratio * 100).toFixed(1)}%</small>
         </div>
       </div>
 
       <section className="widget" style={{ marginBottom: 16 }}>
         <div className="widget-head">
           <div>
-            <h2>All 7 Detectors Status & Model Comparison</h2>
-            <p className="muted">Zero fabricated metrics — unavailable evaluations explicitly shown as `—` with provenance label source</p>
+            <h2>All Detectors Status · Live Runtime vs Offline Benchmark</h2>
+            <p className="muted">Live Runtime Volume &amp; Live NOC Precision come from PostgreSQL; Offline Benchmark F1 comes from controlled synthetic/holdout artifacts</p>
           </div>
         </div>
         <div className="table-wrap">
@@ -83,11 +91,10 @@ export function MLDriftPage() {
                 <th>Detector</th>
                 <th>Mode</th>
                 <th>Status</th>
-                <th>Runtime Volume</th>
-                <th>Precision</th>
-                <th>Recall</th>
-                <th>F1-Score</th>
-                <th>Evaluation Label Source</th>
+                <th>Live Volume</th>
+                <th>Live NOC Prec</th>
+                <th>Offline F1</th>
+                <th>Provenance / Label Source</th>
               </tr>
             </thead>
             <tbody>
@@ -96,9 +103,14 @@ export function MLDriftPage() {
                   <td><b><code>{d.name}</code></b></td>
                   <td><span className={`pill ${d.mode === 'OFFICIAL_ACTIVE' ? 'blue' : 'gray'}`}>{d.mode}</span></td>
                   <td><span className={`pill ${d.status.includes('ACTIVE') || d.status === 'READY' ? 'green' : 'amber'}`}>{d.status}</span></td>
-                  <td>{d.detection_volume}</td>
-                  <td>{d.metrics?.precision != null ? d.metrics.precision.toFixed(3) : '—'}</td>
-                  <td>{d.metrics?.recall != null ? d.metrics.recall.toFixed(3) : '—'}</td>
+                  <td><b>{d.detection_volume}</b></td>
+                  <td>
+                    {d.live_reviewed && d.live_reviewed.live_precision != null ? (
+                      <span className="c-green"><b>{(d.live_reviewed.live_precision * 100).toFixed(0)}%</b> <span className="muted">({d.live_reviewed.confirmed_tp}/{d.live_reviewed.reviewed})</span></span>
+                    ) : (
+                      <span className="muted">—</span>
+                    )}
+                  </td>
                   <td><b>{d.metrics?.f1 != null ? d.metrics.f1.toFixed(3) : '—'}</b></td>
                   <td className="muted">{d.label_source}</td>
                 </tr>

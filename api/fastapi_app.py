@@ -169,8 +169,11 @@ def operations_timeseries(
     end: str | None = Query(default=None),
     carrier: str | None = Query(default=None),
     error_code: str | None = Query(default=None),
+    campaign_id: int | None = Query(default=None, ge=1),
 ):
-    return envelope(get_runtime().timeseries(range, start=start, end=end, carrier=carrier, error_code=error_code))
+    return envelope(
+        get_runtime().timeseries(range, start=start, end=end, carrier=carrier, error_code=error_code, campaign_id=campaign_id)
+    )
 
 
 @app.get("/api/v1/carriers/observations")
@@ -201,9 +204,10 @@ def errors_breakdown(
     end: str | None = Query(default=None),
     carrier: str | None = Query(default=None),
     error_code: str | None = Query(default=None),
+    campaign_id: int | None = Query(default=None, ge=1),
 ):
     return envelope(
-        get_runtime().errors(range, carrier=carrier, error_code=error_code, start=start, end=end),
+        get_runtime().errors(range, carrier=carrier, error_code=error_code, start=start, end=end, campaign_id=campaign_id),
         source="error_detail",
     )
 
@@ -215,9 +219,10 @@ def duration_golden_hour(
     end: str | None = Query(default=None),
     carrier: str | None = Query(default=None),
     error_code: str | None = Query(default=None),
+    campaign_id: int | None = Query(default=None, ge=1),
 ):
     return envelope(
-        get_runtime().duration_golden_hour(range, start=start, end=end, carrier=carrier, error_code=error_code),
+        get_runtime().duration_golden_hour(range, start=start, end=end, carrier=carrier, error_code=error_code, campaign_id=campaign_id),
         source="duration_analytics",
     )
 
@@ -229,10 +234,11 @@ def analytics_heatmap(
     end: str | None = Query(default=None),
     carrier: str | None = Query(default=None),
     error_code: str | None = Query(default=None),
+    campaign_id: int | None = Query(default=None, ge=1),
 ):
     return envelope(
         get_runtime().analytics_heatmap_and_compare(
-            range_key=range, start=start, end=end, carrier=carrier, error_code=error_code
+            range_key=range, start=start, end=end, carrier=carrier, error_code=error_code, campaign_id=campaign_id
         ),
         source="analytics_heatmap",
     )
@@ -376,6 +382,22 @@ def list_anomalies(
         ),
         source="anomalies",
     )
+
+
+@app.get("/api/v1/anomalies/early-shadow")
+def early_shadow_anomalies(
+    window_minutes: int | None = Query(default=None),
+    limit: int = Query(default=150, ge=1, le=500),
+):
+    return envelope(
+        get_runtime().early_shadow_overview(window_minutes=window_minutes, limit=limit),
+        source="early_shadow_1m_5m_15m",
+    )
+
+
+@app.post("/api/v1/anomalies/early-shadow/run")
+def trigger_early_shadow_run():
+    return envelope(get_runtime().run_early_and_shadow_detection(), source="early_shadow_1m_5m_15m")
 
 
 @app.get("/api/v1/logs")
