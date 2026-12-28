@@ -1,0 +1,62 @@
+import React from 'react'
+import { Globe, Moon, Sun } from 'lucide-react'
+import { useFilters } from '../context/FilterContext'
+import type { HealthData, NavPage } from '../types'
+
+const PAGE_TITLES: Record<NavPage, { section: string; title: string }> = {
+  overview: { section: 'Monitoring', title: '01. Overview' },
+  carriers: { section: 'Monitoring', title: '02. Carriers' },
+  analytics: { section: 'Monitoring', title: '03. Analytics' },
+  anomalies: { section: 'Investigation', title: '04. Anomalies' },
+  logs: { section: 'Investigation', title: '05. Logs & Traces' },
+  incidents: { section: 'Investigation', title: '06. Incidents' },
+  'ml-drift': { section: 'Intelligence', title: '07. ML & Drift' },
+  'data-quality': { section: 'Platform', title: '08. Data Quality' },
+  'system-health': { section: 'Platform', title: '09. System Health' },
+  settings: { section: 'Platform', title: '10. Settings' },
+}
+
+export function TopHeader({
+  health,
+}: {
+  health: HealthData | null
+}) {
+  const { page, prefs, updatePrefs } = useFilters()
+  const meta = PAGE_TITLES[page]
+
+  return (
+    <header className="top-header">
+      <div className="breadcrumb-wrap">
+        <div className="breadcrumb">
+          <span>SCC Platform</span>
+          <span>/</span>
+          <span>{meta.section}</span>
+          <span>/</span>
+          <b>{meta.title}</b>
+        </div>
+      </div>
+
+      <div className="header-right">
+        <span className={health?.status === 'healthy' ? 'pill green' : 'pill amber'}>
+          <span className="status-dot" />
+          {health?.status === 'healthy' ? 'API Connected' : 'Connecting...'}
+        </span>
+        {health && (
+          <span className={health.reconciliation.mismatch_count === 0 ? 'pill blue' : 'pill red'}>
+            Reconcile: {health.reconciliation.status}
+          </span>
+        )}
+        <span className="pill gray" title="Active display timezone">
+          <Globe size={12} /> {prefs.timezone === 'UTC' ? 'UTC' : 'ICT (UTC+7)'}
+        </span>
+        <button
+          className="btn sm"
+          onClick={() => updatePrefs({ theme: prefs.theme === 'dark' ? 'light' : 'dark' })}
+          title="Toggle Dark / Light Mode"
+        >
+          {prefs.theme === 'dark' ? <Sun size={14} /> : <Moon size={14} />}
+        </button>
+      </div>
+    </header>
+  )
+}

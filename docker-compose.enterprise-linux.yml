@@ -1,0 +1,12 @@
+services:
+  enterprise_frontend:
+    build:
+      context: ./frontend_enterprise_linux
+      dockerfile: Dockerfile
+    image: scc_enterprise_frontend_linux:local
+    container_name: scc_enterprise_frontend_linux
+    ports:
+      - "127.0.0.1:5176:80"
+    depends_on:
+      - api
+    restart: unless-stopped
