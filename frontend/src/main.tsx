@@ -8,6 +8,7 @@ import { TopHeader } from './components/TopHeader'
 import { FilterProvider, useFilters } from './context/FilterContext'
 import { AnalyticsPage } from './pages/AnalyticsPage'
 import { AnomaliesPage } from './pages/AnomaliesPage'
+import { CampaignsPage } from './pages/CampaignsPage'
 import { CarriersPage } from './pages/CarriersPage'
 import { DataQualityPage } from './pages/DataQualityPage'
 import { IncidentsPage } from './pages/IncidentsPage'
@@ -59,7 +60,7 @@ function Shell() {
       <Sidebar activeAnomalies={health?.counts.unreviewed_incidents ?? health?.counts.detection_incidents ?? 0} />
       <div className="enterprise-main">
         <TopHeader health={health} onSimulate={handleSimulate} simBusy={simBusy} />
-        {page !== 'settings' && page !== 'system-health' && <GlobalFilterBar />}
+        {page !== 'settings' && page !== 'system-health' && page !== 'campaigns' && <GlobalFilterBar />}
         {toast && (
           <div className="toast-bar">
             <CheckCircle2 size={15} /> <span>{toast}</span>
@@ -69,6 +70,7 @@ function Shell() {
           {page === 'overview' && <OverviewPage />}
           {page === 'carriers' && <CarriersPage />}
           {page === 'analytics' && <AnalyticsPage />}
+          {page === 'campaigns' && <CampaignsPage />}
           {page === 'anomalies' && <AnomaliesPage />}
           {page === 'logs' && <LogsExplorerPage />}
           {page === 'incidents' && <IncidentsPage />}

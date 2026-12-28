@@ -255,6 +255,7 @@ code {
 
 select,
 input[type="text"],
+input[type="date"],
 input[type="datetime-local"],
 textarea {
   background: var(--bg-surface);

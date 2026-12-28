@@ -19,7 +19,7 @@ import os
 import platform
 import time
 from collections import Counter, defaultdict
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -85,6 +85,8 @@ except ImportError:
 def _json_val(v: Any) -> Any:
     if isinstance(v, datetime):
         return _fmt_utc(v)
+    if isinstance(v, date):
+        return v.isoformat()
     if isinstance(v, Decimal):
         return float(v)
     return v
@@ -1633,7 +1635,14 @@ class PostgresRuntimeAdapter:
     # ------------------------------------------------------------------
     # Live Controlled Batch Simulation directly into PostgreSQL
     # ------------------------------------------------------------------
-    def generate_bucket_cdrs(self, *, bucket_start: datetime, scenario: str = "normal", outage_carrier: str = "VIETTEL") -> list[dict[str, Any]]:
+    def generate_bucket_cdrs(
+        self,
+        *,
+        bucket_start: datetime,
+        scenario: str = "normal",
+        outage_carrier: str = "VIETTEL",
+        campaign_id: int | None = None,
+    ) -> list[dict[str, Any]]:
         import random
         rng = random.Random()
         b_start = _floor_15m(_parse_iso(bucket_start))
@@ -1645,10 +1654,16 @@ class PostgresRuntimeAdapter:
             n_calls = max(100, int(rng.gauss(380.0, 16.0)))
         else:
             n_calls = max(50, int(rng.gauss(base_mu, 16.0)))
+        target_camp = int(campaign_id) if campaign_id is not None else 1
         with self._connect() as conn:
             with conn.cursor() as cur:
                 cur.execute("SELECT COALESCE(MAX(call_id), 100000) + 1 FROM public.calls_stream")
                 call_id = int(cur.fetchone()[0])
+                cur.execute("SELECT customer_id FROM public.campaign_targets WHERE campaign_id = %s", (target_camp,))
+                camp_custs = [int(r[0]) for r in cur.fetchall()]
+                if not camp_custs:
+                    cur.execute("SELECT customer_id FROM public.customers ORDER BY customer_id LIMIT 200")
+                    camp_custs = [int(r[0]) for r in cur.fetchall()] or [1]
 
         carriers = ("VIETTEL", "VNPT", "MOBIFONE")
         normal_res = ("ANSWERED", "NO_ANSWER", "BUSY", "CALLBACK_REQUESTED", "VOICEMAIL")
@@ -1678,11 +1693,640 @@ class PostgresRuntimeAdapter:
                 "result_code": res,
                 "carrier": carrier,
                 "employee_id": rng.randint(2, 6),
-                "campaign_id": 1,
-                "customer_id": rng.randint(1, 200),
+                "campaign_id": target_camp,
+                "customer_id": rng.choice(camp_custs),
             })
             call_id += 1
         return records
+
+    # ------------------------------------------------------------------
+    # Data Analyst Business Workbench & Campaigns CRUD (PostgreSQL)
+    # ------------------------------------------------------------------
+    def analytics_business_workbench(
+        self,
+        *,
+        range_key: str = "7d",
+        start: str | None = None,
+        end: str | None = None,
+        carrier: str | None = None,
+        error_code: str | None = None,
+        campaign_id: int | None = None,
+    ) -> dict[str, Any]:
+        start_dt, end_dt = self._range_bounds(range_key, start=start, end=end)
+        clauses = ["cs.start_time >= %s", "cs.start_time < %s"]
+        args: list[Any] = [start_dt, end_dt]
+        if carrier and carrier != "All":
+            clauses.append("cs.carrier = %s")
+            args.append(carrier)
+        if error_code and error_code != "All":
+            clauses.append("cs.result_code = %s")
+            args.append(error_code)
+        if campaign_id is not None:
+            clauses.append("cs.campaign_id = %s")
+            args.append(int(campaign_id))
+        where_sql = " AND ".join(clauses)
+
+        with self._connect() as conn:
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                # 1. Short-call & duration percentiles
+                cur.execute(
+                    f"""
+                    SELECT COUNT(*)::int AS total_calls,
+                           COUNT(*) FILTER (WHERE cs.duration <= 10)::int AS short_calls_le_10s,
+                           COALESCE(ROUND(AVG(cs.duration)::numeric, 2), 0.0) AS mean_duration_s,
+                           COALESCE(ROUND((PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY cs.duration))::numeric, 1), 0.0) AS p50_duration_s,
+                           COALESCE(ROUND((PERCENTILE_CONT(0.90) WITHIN GROUP (ORDER BY cs.duration))::numeric, 1), 0.0) AS p90_duration_s,
+                           COALESCE(ROUND((PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY cs.duration))::numeric, 1), 0.0) AS p95_duration_s
+                    FROM public.calls_stream cs
+                    WHERE {where_sql}
+                    """,
+                    args,
+                )
+                sc_row = cur.fetchone()
+                tot_sc = int(sc_row["total_calls"] or 0)
+                short_cnt = int(sc_row["short_calls_le_10s"] or 0)
+                short_call_summary = {
+                    "total_calls": tot_sc,
+                    "short_calls_le_10s": short_cnt,
+                    "short_call_ratio_pct": round(100.0 * short_cnt / tot_sc, 2) if tot_sc else 0.0,
+                    "mean_duration_s": float(sc_row["mean_duration_s"] or 0.0),
+                    "p50_duration_s": float(sc_row["p50_duration_s"] or 0.0),
+                    "p90_duration_s": float(sc_row["p90_duration_s"] or 0.0),
+                    "p95_duration_s": float(sc_row["p95_duration_s"] or 0.0),
+                }
+
+                # 2. Power BI Golden Hours Matrix (all observed hours 00..23)
+                cur.execute(
+                    f"""
+                    SELECT EXTRACT(HOUR FROM cs.start_time)::int AS hr,
+                           COUNT(*)::int AS calls_total,
+                           COUNT(*) FILTER (WHERE cs.result_code = 'ANSWERED')::int AS calls_answered,
+                           COUNT(*) FILTER (WHERE cs.result_code = ANY(%s))::int AS calls_connected,
+                           COUNT(*) FILTER (WHERE cs.result_code = ANY(%s))::int AS technical_failures,
+                           COUNT(*) FILTER (WHERE cs.duration <= 10)::int AS short_calls,
+                           COALESCE(ROUND(AVG(cs.duration)::numeric, 2), 0.0) AS avg_duration_s
+                    FROM public.calls_stream cs
+                    WHERE {where_sql}
+                    GROUP BY 1 ORDER BY 1 ASC
+                    """,
+                    [list(CONNECTED_RESULTS), list(TECHNICAL_FAILURE_RESULTS), *args],
+                )
+                gh_rows = []
+                for r in cur.fetchall():
+                    t = int(r["calls_total"] or 0)
+                    ans = int(r["calls_answered"] or 0)
+                    con = int(r["calls_connected"] or 0)
+                    tf = int(r["technical_failures"] or 0)
+                    sh = int(r["short_calls"] or 0)
+                    avg_d = float(r["avg_duration_s"] or 0.0)
+                    asr = round(100.0 * ans / t, 2) if t else 0.0
+                    cr = round(100.0 * con / t, 2) if t else 0.0
+                    fr = round(100.0 * tf / t, 2) if t else 0.0
+                    shr = round(100.0 * sh / t, 2) if t else 0.0
+                    dur_norm = min(avg_d / 120.0 * 100.0, 100.0)
+                    score = round(max(0.0, 0.45 * asr + 0.30 * cr + 0.15 * dur_norm - 0.50 * fr), 1)
+                    hr = int(r["hr"])
+                    gh_rows.append({
+                        "hour": hr,
+                        "label": f"{hr:02d}:00–{(hr + 1) % 24:02d}:00",
+                        "calls_total": t,
+                        "calls_answered": ans,
+                        "calls_connected": con,
+                        "technical_failures": tf,
+                        "asr_pct": asr,
+                        "connection_rate_pct": cr,
+                        "failure_rate_pct": fr,
+                        "avg_duration_s": avg_d,
+                        "short_call_ratio_pct": shr,
+                        "golden_score": score,
+                    })
+                ranked = sorted(gh_rows, key=lambda x: (-x["golden_score"], -x["calls_total"]))
+                rank_map = {item["hour"]: idx + 1 for idx, item in enumerate(ranked)}
+                for item in gh_rows:
+                    rk = rank_map[item["hour"]]
+                    item["rank"] = rk
+                    if item["failure_rate_pct"] >= 8.0 or item["golden_score"] < 30.0:
+                        item["tier"] = "AVOID"
+                    elif rk <= 3 and item["golden_score"] >= 45.0:
+                        item["tier"] = "GOLDEN"
+                    elif item["golden_score"] >= 40.0:
+                        item["tier"] = "GOOD"
+                    else:
+                        item["tier"] = "STANDARD"
+
+                # 3. Full Business Disposition Breakdown (joined with public.call_results)
+                cur.execute(
+                    f"""
+                    SELECT cs.result_code,
+                           COALESCE(cr.description, cs.result_code) AS description,
+                           COALESCE(cr.is_system_error, cs.result_code = ANY(%s)) AS is_system_error,
+                           COUNT(*)::int AS calls,
+                           COALESCE(ROUND(AVG(cs.duration)::numeric, 1), 0.0) AS avg_duration_s
+                    FROM public.calls_stream cs
+                    LEFT JOIN public.call_results cr ON cr.result_code = cs.result_code
+                    WHERE {where_sql}
+                    GROUP BY 1, 2, 3
+                    ORDER BY calls DESC
+                    """,
+                    [list(TECHNICAL_FAILURE_RESULTS), *args],
+                )
+                dispositions = []
+                for r in cur.fetchall():
+                    code = str(r["result_code"] or "UNKNOWN")
+                    cnt = int(r["calls"] or 0)
+                    cat = (
+                        "TECHNICAL_ERROR"
+                        if (bool(r["is_system_error"]) or code in TECHNICAL_FAILURE_RESULTS)
+                        else ("CONNECTED" if code in CONNECTED_RESULTS else "BUSINESS_NON_CONNECT")
+                    )
+                    dispositions.append({
+                        "result_code": code,
+                        "description": str(r["description"]),
+                        "category": cat,
+                        "calls": cnt,
+                        "share_pct": round(100.0 * cnt / tot_sc, 2) if tot_sc else 0.0,
+                        "avg_duration_s": float(r["avg_duration_s"] or 0.0),
+                    })
+
+                # 4. Multi-Carrier Time-Series Trend (hourly buckets for crisp overlay)
+                cur.execute(
+                    f"""
+                    SELECT date_trunc('hour', cs.start_time) AS bucket_time,
+                           COALESCE(NULLIF(trim(cs.carrier), ''), 'UNKNOWN') AS carrier,
+                           COUNT(*)::int AS calls_total,
+                           COUNT(*) FILTER (WHERE cs.result_code = 'ANSWERED')::int AS calls_answered,
+                           COUNT(*) FILTER (WHERE cs.result_code = ANY(%s))::int AS technical_failures
+                    FROM public.calls_stream cs
+                    WHERE {where_sql}
+                    GROUP BY 1, 2
+                    ORDER BY 1 ASC, 2 ASC
+                    """,
+                    [list(TECHNICAL_FAILURE_RESULTS), *args],
+                )
+                ct_map: dict[str, dict[str, Any]] = {}
+                carriers_seen: set[str] = set()
+                for r in cur.fetchall():
+                    bt = _fmt_utc(r["bucket_time"])
+                    car = str(r["carrier"])
+                    carriers_seen.add(car)
+                    t = int(r["calls_total"] or 0)
+                    ans = int(r["calls_answered"] or 0)
+                    tf = int(r["technical_failures"] or 0)
+                    ct_map.setdefault(bt, {"bucket_time": bt, "carriers": {}})["carriers"][car] = {
+                        "calls_total": t,
+                        "asr_pct": round(100.0 * ans / t, 2) if t else 0.0,
+                        "failure_rate_pct": round(100.0 * tf / t, 2) if t else 0.0,
+                    }
+                carrier_trend = {
+                    "carriers": sorted(carriers_seen),
+                    "points": [ct_map[k] for k in sorted(ct_map)],
+                }
+
+                # 5. Employee / Agent Productivity (joined with public.employees)
+                cur.execute(
+                    f"""
+                    SELECT e.employee_id, e.employee_code, e.full_name, e.position, e.status,
+                           COUNT(cs.call_id)::int AS calls_total,
+                           COUNT(cs.call_id) FILTER (WHERE cs.result_code = 'ANSWERED')::int AS calls_answered,
+                           COUNT(cs.call_id) FILTER (WHERE cs.result_code = ANY(%s))::int AS calls_connected,
+                           COUNT(cs.call_id) FILTER (WHERE cs.result_code = ANY(%s))::int AS technical_failures,
+                           COUNT(cs.call_id) FILTER (WHERE cs.duration <= 10)::int AS short_calls,
+                           COALESCE(ROUND(AVG(cs.duration)::numeric, 1), 0.0) AS avg_duration_s
+                    FROM public.employees e
+                    LEFT JOIN public.calls_stream cs
+                      ON cs.employee_id = e.employee_id AND {where_sql}
+                    GROUP BY e.employee_id, e.employee_code, e.full_name, e.position, e.status
+                    ORDER BY calls_total DESC, e.employee_id ASC
+                    """,
+                    [list(CONNECTED_RESULTS), list(TECHNICAL_FAILURE_RESULTS), *args],
+                )
+                employees_perf = []
+                for r in cur.fetchall():
+                    t = int(r["calls_total"] or 0)
+                    ans = int(r["calls_answered"] or 0)
+                    con = int(r["calls_connected"] or 0)
+                    tf = int(r["technical_failures"] or 0)
+                    sh = int(r["short_calls"] or 0)
+                    employees_perf.append({
+                        "employee_id": int(r["employee_id"]),
+                        "employee_code": str(r["employee_code"]),
+                        "full_name": str(r["full_name"]),
+                        "position": str(r["position"]),
+                        "status": str(r["status"]),
+                        "calls_total": t,
+                        "calls_answered": ans,
+                        "asr_pct": round(100.0 * ans / t, 2) if t else 0.0,
+                        "connection_rate_pct": round(100.0 * con / t, 2) if t else 0.0,
+                        "technical_failures": tf,
+                        "failure_rate_pct": round(100.0 * tf / t, 2) if t else 0.0,
+                        "short_call_ratio_pct": round(100.0 * sh / t, 2) if t else 0.0,
+                        "avg_duration_s": float(r["avg_duration_s"] or 0.0),
+                    })
+
+                # 6. Campaign Rollup for Analytics filter & comparison
+                cur.execute(
+                    f"""
+                    SELECT c.campaign_id, c.campaign_name, c.status,
+                           COUNT(cs.call_id)::int AS calls_total,
+                           COUNT(cs.call_id) FILTER (WHERE cs.result_code = 'ANSWERED')::int AS calls_answered,
+                           COUNT(cs.call_id) FILTER (WHERE cs.result_code = ANY(%s))::int AS calls_connected,
+                           COUNT(cs.call_id) FILTER (WHERE cs.result_code = ANY(%s))::int AS technical_failures,
+                           COALESCE(ROUND(AVG(cs.duration)::numeric, 1), 0.0) AS avg_duration_s
+                    FROM public.campaigns c
+                    LEFT JOIN public.calls_stream cs
+                      ON cs.campaign_id = c.campaign_id AND {where_sql}
+                    GROUP BY c.campaign_id, c.campaign_name, c.status
+                    ORDER BY calls_total DESC, c.campaign_id ASC
+                    """,
+                    [list(CONNECTED_RESULTS), list(TECHNICAL_FAILURE_RESULTS), *args],
+                )
+                camp_rollup = []
+                for r in cur.fetchall():
+                    t = int(r["calls_total"] or 0)
+                    ans = int(r["calls_answered"] or 0)
+                    con = int(r["calls_connected"] or 0)
+                    tf = int(r["technical_failures"] or 0)
+                    camp_rollup.append({
+                        "campaign_id": int(r["campaign_id"]),
+                        "campaign_name": str(r["campaign_name"]),
+                        "status": str(r["status"]),
+                        "calls_total": t,
+                        "asr_pct": round(100.0 * ans / t, 2) if t else 0.0,
+                        "connection_rate_pct": round(100.0 * con / t, 2) if t else 0.0,
+                        "failure_rate_pct": round(100.0 * tf / t, 2) if t else 0.0,
+                        "avg_duration_s": float(r["avg_duration_s"] or 0.0),
+                    })
+
+        return {
+            "range": {"start": _fmt_utc(start_dt), "end": _fmt_utc(end_dt)},
+            "short_call_summary": short_call_summary,
+            "golden_hours_matrix": gh_rows,
+            "disposition_breakdown": dispositions,
+            "carrier_trend": carrier_trend,
+            "employee_performance": employees_perf,
+            "campaign_rollup": camp_rollup,
+        }
+
+    def list_campaigns(self, *, status: str | None = None) -> dict[str, Any]:
+        clauses = []
+        args: list[Any] = []
+        if status and status != "All":
+            clauses.append("c.status = %s")
+            args.append(status)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+
+        with self._connect() as conn:
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute(
+                    f"""
+                    WITH target_stats AS (
+                        SELECT campaign_id,
+                               COUNT(*)::int AS targets_total,
+                               COUNT(*) FILTER (WHERE status = 'queued')::int AS targets_queued,
+                               COUNT(*) FILTER (WHERE status = 'in_progress')::int AS targets_in_progress,
+                               COUNT(*) FILTER (WHERE status = 'done')::int AS targets_done,
+                               COUNT(*) FILTER (WHERE status IN ('failed', 'declined'))::int AS targets_failed
+                        FROM public.campaign_targets
+                        GROUP BY campaign_id
+                    ),
+                    call_stats AS (
+                        SELECT campaign_id,
+                               COUNT(*)::int AS calls_total,
+                               COUNT(*) FILTER (WHERE result_code = 'ANSWERED')::int AS calls_answered,
+                               COUNT(*) FILTER (WHERE result_code = ANY(%s))::int AS calls_connected,
+                               COUNT(*) FILTER (WHERE result_code = ANY(%s))::int AS technical_failures,
+                               COUNT(*) FILTER (WHERE result_code = ANY(%s))::int AS business_failures,
+                               COALESCE(ROUND(AVG(duration)::numeric, 1), 0.0) AS avg_duration_s,
+                               COUNT(DISTINCT employee_id) FILTER (WHERE employee_id IS NOT NULL)::int AS active_agents,
+                               MAX(start_time) AS latest_call_time
+                        FROM public.calls_stream
+                        WHERE campaign_id IS NOT NULL
+                        GROUP BY campaign_id
+                    )
+                    SELECT c.campaign_id, c.campaign_name, c.description, c.start_date, c.end_date,
+                           c.status, c.manager_id, c.created_by, c.created_at,
+                           m.full_name AS manager_name, m.employee_code AS manager_code,
+                           cb.full_name AS created_by_name,
+                           COALESCE(ts.targets_total, 0) AS targets_total,
+                           COALESCE(ts.targets_queued, 0) AS targets_queued,
+                           COALESCE(ts.targets_in_progress, 0) AS targets_in_progress,
+                           COALESCE(ts.targets_done, 0) AS targets_done,
+                           COALESCE(ts.targets_failed, 0) AS targets_failed,
+                           COALESCE(cs.calls_total, 0) AS calls_total,
+                           COALESCE(cs.calls_answered, 0) AS calls_answered,
+                           COALESCE(cs.calls_connected, 0) AS calls_connected,
+                           COALESCE(cs.technical_failures, 0) AS technical_failures,
+                           COALESCE(cs.business_failures, 0) AS business_failures,
+                           COALESCE(cs.avg_duration_s, 0.0) AS avg_duration_s,
+                           COALESCE(cs.active_agents, 0) AS active_agents,
+                           cs.latest_call_time
+                    FROM public.campaigns c
+                    LEFT JOIN public.employees m ON m.employee_id = c.manager_id
+                    LEFT JOIN public.employees cb ON cb.employee_id = c.created_by
+                    LEFT JOIN target_stats ts ON ts.campaign_id = c.campaign_id
+                    LEFT JOIN call_stats cs ON cs.campaign_id = c.campaign_id
+                    {where_sql}
+                    ORDER BY c.campaign_id DESC
+                    """,
+                    [list(CONNECTED_RESULTS), list(TECHNICAL_FAILURE_RESULTS), list(BUSINESS_FAILURE_RESULTS), *args],
+                )
+                campaigns = []
+                for r in cur.fetchall():
+                    item = _clean_row(r)
+                    t = int(item["calls_total"] or 0)
+                    item["asr_pct"] = round(100.0 * int(item["calls_answered"] or 0) / t, 2) if t else 0.0
+                    item["connection_rate_pct"] = round(100.0 * int(item["calls_connected"] or 0) / t, 2) if t else 0.0
+                    item["failure_rate_pct"] = round(100.0 * int(item["technical_failures"] or 0) / t, 2) if t else 0.0
+                    tgt = int(item["targets_total"] or 0)
+                    item["target_completion_pct"] = round(100.0 * int(item["targets_done"] or 0) / tgt, 1) if tgt else 0.0
+                    campaigns.append(item)
+
+                cur.execute(
+                    "SELECT employee_id, employee_code, full_name, position, status FROM public.employees ORDER BY employee_id ASC"
+                )
+                employees = [_clean_row(r) for r in cur.fetchall()]
+                cur.execute("SELECT COUNT(*)::int AS cnt FROM public.customers")
+                customers_total = int(cur.fetchone()["cnt"])
+                cur.execute("SELECT result_id, result_code, description, is_system_error FROM public.call_results ORDER BY result_id ASC")
+                call_results = [_clean_row(r) for r in cur.fetchall()]
+
+        return {
+            "campaigns": campaigns,
+            "employees": employees,
+            "customers_total": customers_total,
+            "call_results": call_results,
+        }
+
+    def create_campaign(
+        self,
+        *,
+        campaign_name: str,
+        description: str = "",
+        start_date: str,
+        end_date: str | None = None,
+        status: str = "draft",
+        manager_id: int = 1,
+        created_by: int = 1,
+    ) -> dict[str, Any]:
+        if status not in {"draft", "running", "paused", "completed", "canceled"}:
+            raise ValueError(f"Unsupported campaign status: {status}")
+        with self._connect() as conn:
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute("SELECT 1 FROM public.employees WHERE employee_id = %s", (manager_id,))
+                if not cur.fetchone():
+                    raise ValueError(f"manager_id={manager_id} does not exist in public.employees")
+                cur.execute("SELECT 1 FROM public.employees WHERE employee_id = %s", (created_by,))
+                if not cur.fetchone():
+                    raise ValueError(f"created_by={created_by} does not exist in public.employees")
+                cur.execute(
+                    """
+                    INSERT INTO public.campaigns
+                        (campaign_name, description, start_date, end_date, status, manager_id, created_by)
+                    VALUES (%s, %s, %s::date, %s::date, %s, %s, %s)
+                    RETURNING *
+                    """,
+                    (
+                        campaign_name.strip(),
+                        description.strip() or None,
+                        start_date,
+                        end_date or None,
+                        status,
+                        int(manager_id),
+                        int(created_by),
+                    ),
+                )
+                created = _clean_row(cur.fetchone())
+            conn.commit()
+        return created
+
+    def update_campaign(
+        self,
+        campaign_id: int,
+        *,
+        campaign_name: str | None = None,
+        description: str | None = None,
+        start_date: str | None = None,
+        end_date: str | None = None,
+        status: str | None = None,
+        manager_id: int | None = None,
+    ) -> dict[str, Any]:
+        updates, args = [], []
+        if campaign_name is not None:
+            updates.append("campaign_name = %s")
+            args.append(campaign_name.strip())
+        if description is not None:
+            updates.append("description = %s")
+            args.append(description.strip() or None)
+        if start_date is not None:
+            updates.append("start_date = %s::date")
+            args.append(start_date)
+        if end_date is not None:
+            updates.append("end_date = %s::date")
+            args.append(end_date or None)
+        if status is not None:
+            if status not in {"draft", "running", "paused", "completed", "canceled"}:
+                raise ValueError(f"Unsupported campaign status: {status}")
+            updates.append("status = %s")
+            args.append(status)
+        if manager_id is not None:
+            updates.append("manager_id = %s")
+            args.append(int(manager_id))
+        if not updates:
+            raise ValueError("No fields provided to update")
+        with self._connect() as conn:
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                if manager_id is not None:
+                    cur.execute("SELECT 1 FROM public.employees WHERE employee_id = %s", (int(manager_id),))
+                    if not cur.fetchone():
+                        raise ValueError(f"manager_id={manager_id} does not exist in public.employees")
+                cur.execute(
+                    f"UPDATE public.campaigns SET {', '.join(updates)} WHERE campaign_id = %s RETURNING *",
+                    [*args, int(campaign_id)],
+                )
+                row = cur.fetchone()
+                if not row:
+                    raise KeyError(f"campaign_id={campaign_id} not found")
+                updated = _clean_row(row)
+            conn.commit()
+        return updated
+
+    def campaign_detail(self, campaign_id: int) -> dict[str, Any]:
+        listing = self.list_campaigns()
+        camp = next((c for c in listing["campaigns"] if int(c["campaign_id"]) == int(campaign_id)), None)
+        if camp is None:
+            raise KeyError(f"campaign_id={campaign_id} not found")
+
+        with self._connect() as conn:
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                # 1. Time-series from canonical call_timeseries_campaign
+                cur.execute(
+                    """
+                    SELECT bucket_time, calls_total, calls_answered, calls_connected,
+                           technical_failures, business_failures, unknown_results,
+                           avg_duration, n_employees
+                    FROM public.call_timeseries_campaign
+                    WHERE campaign_id = %s
+                    ORDER BY bucket_time ASC
+                    LIMIT 300
+                    """,
+                    (int(campaign_id),),
+                )
+                ts_rows = []
+                for r in cur.fetchall():
+                    t = int(r["calls_total"] or 0)
+                    ts_rows.append({
+                        "bucket_time": _fmt_utc(r["bucket_time"]),
+                        "calls_total": t,
+                        "calls_answered": int(r["calls_answered"] or 0),
+                        "calls_connected": int(r["calls_connected"] or 0),
+                        "technical_failures": int(r["technical_failures"] or 0),
+                        "business_failures": int(r["business_failures"] or 0),
+                        "asr_pct": round(100.0 * int(r["calls_answered"] or 0) / t, 2) if t else 0.0,
+                        "failure_rate_pct": round(100.0 * int(r["technical_failures"] or 0) / t, 2) if t else 0.0,
+                        "avg_duration": float(r["avg_duration"] or 0.0),
+                        "n_employees": int(r["n_employees"] or 0),
+                    })
+
+                # 2. Dispositions for this campaign
+                cur.execute(
+                    """
+                    SELECT cs.result_code,
+                           COALESCE(cr.description, cs.result_code) AS description,
+                           COALESCE(cr.is_system_error, cs.result_code = ANY(%s)) AS is_system_error,
+                           COUNT(*)::int AS calls,
+                           COALESCE(ROUND(AVG(cs.duration)::numeric, 1), 0.0) AS avg_duration_s
+                    FROM public.calls_stream cs
+                    LEFT JOIN public.call_results cr ON cr.result_code = cs.result_code
+                    WHERE cs.campaign_id = %s
+                    GROUP BY 1, 2, 3
+                    ORDER BY calls DESC
+                    """,
+                    (list(TECHNICAL_FAILURE_RESULTS), int(campaign_id)),
+                )
+                tot_c = int(camp["calls_total"] or 0)
+                dispositions = [
+                    {
+                        "result_code": str(r["result_code"]),
+                        "description": str(r["description"]),
+                        "category": "TECHNICAL_ERROR"
+                        if (bool(r["is_system_error"]) or r["result_code"] in TECHNICAL_FAILURE_RESULTS)
+                        else ("CONNECTED" if r["result_code"] in CONNECTED_RESULTS else "BUSINESS_NON_CONNECT"),
+                        "calls": int(r["calls"]),
+                        "share_pct": round(100.0 * int(r["calls"]) / tot_c, 2) if tot_c else 0.0,
+                        "avg_duration_s": float(r["avg_duration_s"] or 0.0),
+                    }
+                    for r in cur.fetchall()
+                ]
+
+                # 3. Assigned customer targets joined with customers & calls
+                cur.execute(
+                    """
+                    SELECT ct.customer_id, cu.full_name, cu.phone, cu.email, ct.status, ct.added_at,
+                           COUNT(cl.call_id)::int AS call_attempts,
+                           MAX(cl.start_time) AS last_call_time,
+                           (ARRAY_AGG(cr.result_code ORDER BY cl.start_time DESC) FILTER (WHERE cr.result_code IS NOT NULL))[1] AS last_result_code
+                    FROM public.campaign_targets ct
+                    JOIN public.customers cu ON cu.customer_id = ct.customer_id
+                    LEFT JOIN public.calls cl ON cl.campaign_id = ct.campaign_id AND cl.customer_id = ct.customer_id
+                    LEFT JOIN public.call_results cr ON cr.result_id = cl.result_id
+                    WHERE ct.campaign_id = %s
+                    GROUP BY ct.customer_id, cu.full_name, cu.phone, cu.email, ct.status, ct.added_at
+                    ORDER BY ct.added_at DESC, ct.customer_id ASC
+                    LIMIT 100
+                    """,
+                    (int(campaign_id),),
+                )
+                targets = [_clean_row(r) for r in cur.fetchall()]
+
+                # 4. Available customers not yet assigned to this campaign
+                cur.execute(
+                    """
+                    SELECT cu.customer_id, cu.full_name, cu.phone, cu.email
+                    FROM public.customers cu
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM public.campaign_targets ct
+                        WHERE ct.campaign_id = %s AND ct.customer_id = cu.customer_id
+                    )
+                    ORDER BY cu.customer_id ASC
+                    LIMIT 60
+                    """,
+                    (int(campaign_id),),
+                )
+                available_customers = [_clean_row(r) for r in cur.fetchall()]
+
+                # 5. Recent linked calls (Campaign <-> Customer <-> Employee <-> Result)
+                cur.execute(
+                    """
+                    SELECT cl.call_id, cl.start_time, cl.end_time, cl.duration, cl.carrier,
+                           COALESCE(cr.result_code, 'UNKNOWN') AS result_code,
+                           COALESCE(cr.is_system_error, false) AS is_system_error,
+                           cl.customer_id, cu.full_name AS customer_name, cu.phone AS customer_phone,
+                           cl.employee_id, e.employee_code, e.full_name AS employee_name
+                    FROM public.calls cl
+                    LEFT JOIN public.call_results cr ON cr.result_id = cl.result_id
+                    LEFT JOIN public.customers cu ON cu.customer_id = cl.customer_id
+                    LEFT JOIN public.employees e ON e.employee_id = cl.employee_id
+                    WHERE cl.campaign_id = %s
+                    ORDER BY cl.start_time DESC, cl.call_id DESC
+                    LIMIT 50
+                    """,
+                    (int(campaign_id),),
+                )
+                recent_calls = [_clean_row(r) for r in cur.fetchall()]
+
+        return {
+            "campaign": camp,
+            "timeseries": ts_rows,
+            "dispositions": dispositions,
+            "targets": targets,
+            "available_customers": available_customers,
+            "recent_calls": recent_calls,
+        }
+
+    def upsert_campaign_targets(self, campaign_id: int, *, customer_ids: Sequence[int], status: str = "queued") -> dict[str, Any]:
+        if status not in {"queued", "in_progress", "done", "failed", "declined"}:
+            raise ValueError(f"Unsupported target status: {status}")
+        ids = sorted({int(c) for c in customer_ids})
+        if not ids:
+            return {"campaign_id": int(campaign_id), "assigned": 0}
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT 1 FROM public.campaigns WHERE campaign_id = %s", (int(campaign_id),))
+                if not cur.fetchone():
+                    raise KeyError(f"campaign_id={campaign_id} not found")
+                execute_values(
+                    cur,
+                    """
+                    INSERT INTO public.campaign_targets (campaign_id, customer_id, status)
+                    VALUES %s
+                    ON CONFLICT (campaign_id, customer_id)
+                    DO UPDATE SET status = EXCLUDED.status
+                    """,
+                    [(int(campaign_id), cid, status) for cid in ids],
+                )
+            conn.commit()
+        return {"campaign_id": int(campaign_id), "assigned": len(ids), "status": status}
+
+    def update_campaign_target_status(self, campaign_id: int, customer_id: int, *, status: str) -> dict[str, Any]:
+        if status not in {"queued", "in_progress", "done", "failed", "declined"}:
+            raise ValueError(f"Unsupported target status: {status}")
+        with self._connect() as conn:
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute(
+                    """
+                    UPDATE public.campaign_targets
+                    SET status = %s
+                    WHERE campaign_id = %s AND customer_id = %s
+                    RETURNING campaign_id, customer_id, status, added_at
+                    """,
+                    (status, int(campaign_id), int(customer_id)),
+                )
+                row = cur.fetchone()
+                if not row:
+                    raise KeyError(f"target ({campaign_id}, {customer_id}) not found")
+                res = _clean_row(row)
+            conn.commit()
+        return res
 
     def ingest_and_aggregate(self, records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         """Write through canonical DBWriter (PostgreSQL), rebuild affected buckets, detect, and reconcile."""

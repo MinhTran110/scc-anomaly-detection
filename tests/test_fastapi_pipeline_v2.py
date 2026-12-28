@@ -168,3 +168,64 @@ def test_enterprise_observability_endpoints_logs_heatmap_ml_dq_health(tmp_path):
         assert len(sh.json()["data"]["services"]) == 6
     finally:
         rt.close()
+
+
+def test_da_business_workbench_and_campaigns_crud(tmp_path):
+    client, rt = _client(tmp_path)
+    try:
+        # 1. DA Business Workbench (Golden Hours Matrix, Dispositions, Carrier Trend, Employees)
+        wb = client.get("/api/v1/analytics/business-workbench?range=7d")
+        assert wb.status_code == 200
+        wdata = wb.json()["data"]
+        assert wdata["short_call_summary"]["total_calls"] > 0
+        assert len(wdata["golden_hours_matrix"]) >= 1
+        assert all("golden_score" in h and "tier" in h for h in wdata["golden_hours_matrix"])
+        assert len(wdata["disposition_breakdown"]) >= 2
+        assert len(wdata["employee_performance"]) >= 5
+        assert len(wdata["carrier_trend"]["carriers"]) >= 2
+
+        # 2. Campaigns CRUD + Target assignment + Call linkage
+        lst = client.get("/api/v1/campaigns")
+        assert lst.status_code == 200
+        assert len(lst.json()["data"]["campaigns"]) >= 3
+
+        created = client.post(
+            "/api/v1/campaigns",
+            json={
+                "campaign_name": "Q1 VIP Renewal Wave D",
+                "description": "High-value renewal outreach",
+                "start_date": "2026-12-28",
+                "end_date": "2027-01-15",
+                "status": "draft",
+                "manager_id": 1,
+                "created_by": 1,
+            },
+        )
+        assert created.status_code == 200
+        new_cid = created.json()["data"]["campaign_id"]
+
+        upd = client.patch(f"/api/v1/campaigns/{new_cid}", json={"status": "running"})
+        assert upd.status_code == 200
+        assert upd.json()["data"]["status"] == "running"
+
+        assign = client.post(f"/api/v1/campaigns/{new_cid}/targets", json={"customer_ids": [1, 2, 3], "status": "queued"})
+        assert assign.status_code == 200
+        assert assign.json()["data"]["assigned"] == 3
+
+        tupd = client.patch(f"/api/v1/campaigns/{new_cid}/targets/1", json={"status": "done"})
+        assert tupd.status_code == 200
+        assert tupd.json()["data"]["status"] == "done"
+
+        # Simulate CDR batch linked directly to new campaign
+        sim = client.post("/api/v1/pipeline/simulate", json={"scenario": "normal", "campaign_id": new_cid})
+        assert sim.status_code == 200
+        assert sim.json()["data"]["inserted"] > 0
+
+        det = client.get(f"/api/v1/campaigns/{new_cid}")
+        assert det.status_code == 200
+        ddata = det.json()["data"]
+        assert ddata["campaign"]["calls_total"] > 0
+        assert len(ddata["targets"]) == 3
+        assert len(ddata["recent_calls"]) > 0
+    finally:
+        rt.close()

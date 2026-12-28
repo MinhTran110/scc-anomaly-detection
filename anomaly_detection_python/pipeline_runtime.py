@@ -197,9 +197,45 @@ class PipelineRuntime:
                     created_at         TEXT NOT NULL,
                     updated_at         TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS employees (
+                    employee_id   INTEGER PRIMARY KEY,
+                    employee_code TEXT NOT NULL UNIQUE,
+                    full_name     TEXT NOT NULL,
+                    position      TEXT NOT NULL,
+                    status        TEXT NOT NULL DEFAULT 'active'
+                );
+
+                CREATE TABLE IF NOT EXISTS customers (
+                    customer_id INTEGER PRIMARY KEY,
+                    full_name   TEXT NOT NULL,
+                    phone       TEXT NOT NULL,
+                    email       TEXT
+                );
+
+                CREATE TABLE IF NOT EXISTS campaigns (
+                    campaign_id   INTEGER PRIMARY KEY AUTOINCREMENT,
+                    campaign_name TEXT NOT NULL,
+                    description   TEXT,
+                    start_date    TEXT NOT NULL,
+                    end_date      TEXT,
+                    status        TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft', 'running', 'paused', 'completed', 'canceled')),
+                    manager_id    INTEGER NOT NULL REFERENCES employees(employee_id),
+                    created_by    INTEGER NOT NULL REFERENCES employees(employee_id),
+                    created_at    TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS campaign_targets (
+                    campaign_id INTEGER NOT NULL REFERENCES campaigns(campaign_id) ON DELETE CASCADE,
+                    customer_id INTEGER NOT NULL REFERENCES customers(customer_id) ON DELETE CASCADE,
+                    added_at    TEXT NOT NULL,
+                    status      TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued', 'in_progress', 'done', 'failed', 'declined')),
+                    PRIMARY KEY (campaign_id, customer_id)
+                );
                 """
             )
             now_iso = _fmt_utc(datetime.now(timezone.utc))
+            today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
             self._conn.execute(
                 """
                 INSERT OR IGNORE INTO baseline_versions
@@ -207,6 +243,37 @@ class PipelineRuntime:
                 VALUES (?, NULL, 'ACTIVE', ?, '[]', NULL, ?, ?)
                 """,
                 ("baseline_v1", json.dumps(DEFAULT_HOUR_PROFILES), now_iso, now_iso),
+            )
+            self._conn.executemany(
+                "INSERT OR IGNORE INTO employees (employee_id, employee_code, full_name, position, status) VALUES (?, ?, ?, ?, 'active')",
+                [
+                    (1, "EMP001", "Nguyen Van Quan Ly", "Campaign Manager"),
+                    (2, "EMP002", "Tran Thi Telesale A", "Telesale"),
+                    (3, "EMP003", "Le Van Telesale B", "Telesale"),
+                    (4, "EMP004", "Pham Thi Telesale C", "Telesale"),
+                    (5, "EMP005", "Hoang Van Telesale D", "Telesale"),
+                    (6, "EMP006", "Do Thi Telesale E", "Telesale"),
+                ],
+            )
+            self._conn.executemany(
+                "INSERT OR IGNORE INTO customers (customer_id, full_name, phone, email) VALUES (?, ?, ?, ?)",
+                [(cid, f"Khach hang #{cid:03d}", f"09{cid:08d}", f"cust{cid}@example.com") for cid in range(1, 51)],
+            )
+            self._conn.executemany(
+                """
+                INSERT OR IGNORE INTO campaigns
+                    (campaign_id, campaign_name, description, start_date, end_date, status, manager_id, created_by, created_at)
+                VALUES (?, ?, ?, ?, NULL, 'running', 1, 1, ?)
+                """,
+                [
+                    (1, "Outbound Core Wave A", "Primary outbound campaign", today_str, now_iso),
+                    (2, "Outbound Retention Wave B", "Retention follow-up campaign", today_str, now_iso),
+                    (3, "Outbound Priority Callback C", "Priority callback campaign", today_str, now_iso),
+                ],
+            )
+            self._conn.executemany(
+                "INSERT OR IGNORE INTO campaign_targets (campaign_id, customer_id, added_at, status) VALUES (1, ?, ?, 'queued')",
+                [(cid, now_iso) for cid in range(1, 21)],
             )
             self._conn.commit()
 
@@ -229,6 +296,7 @@ class PipelineRuntime:
         outage_carrier: str = "VIETTEL",
         volume_override: int | None = None,
         seed: int | None = None,
+        campaign_id: int | None = None,
     ) -> list[dict[str, Any]]:
         """Generate realistic completed CDRs for one 15-min UTC bucket."""
         rng = random.Random(seed)
@@ -287,8 +355,8 @@ class PipelineRuntime:
                     "result_code": result_code,
                     "carrier": carrier,
                     "employee_id": rng.randint(2, 6),
-                    "campaign_id": rng.choices([1, 2, 3], weights=[0.5, 0.3, 0.2])[0],
-                    "customer_id": rng.randint(1, 200),
+                    "campaign_id": int(campaign_id) if campaign_id is not None else rng.choices([1, 2, 3], weights=[0.5, 0.3, 0.2])[0],
+                    "customer_id": rng.randint(1, 50),
                 }
             )
             call_id += 1
@@ -2093,3 +2161,325 @@ class PipelineRuntime:
             "services": services,
             "reconciliation": h["reconciliation"],
         }
+
+    # ------------------------------------------------------------------
+    # Data Analyst Business Workbench & Campaigns CRUD (SQLite local)
+    # ------------------------------------------------------------------
+    def analytics_business_workbench(
+        self,
+        *,
+        range_key: str = "7d",
+        start: str | None = None,
+        end: str | None = None,
+        carrier: str | None = None,
+        error_code: str | None = None,
+        campaign_id: int | None = None,
+    ) -> dict[str, Any]:
+        start_iso, end_iso = self._range_bounds(range_key, start=start, end=end)
+        clauses = ["start_time >= ?", "start_time < ?"]
+        args: list[Any] = [start_iso, end_iso]
+        if carrier and carrier != "All":
+            clauses.append("carrier = ?")
+            args.append(carrier)
+        if error_code and error_code != "All":
+            clauses.append("result_code = ?")
+            args.append(error_code)
+        if campaign_id is not None:
+            clauses.append("campaign_id = ?")
+            args.append(int(campaign_id))
+
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT call_id, start_time, duration, result_code, carrier, employee_id, campaign_id FROM calls_stream WHERE {' AND '.join(clauses)} ORDER BY start_time ASC",
+                args,
+            ).fetchall()
+            emps = [dict(r) for r in self._conn.execute("SELECT * FROM employees ORDER BY employee_id").fetchall()]
+            camps = [dict(r) for r in self._conn.execute("SELECT * FROM campaigns ORDER BY campaign_id").fetchall()]
+
+        durs = sorted(int(r["duration"]) for r in rows)
+        tot = len(rows)
+        short_cnt = sum(1 for d in durs if d <= 10)
+
+        def pct(vals: list[int], q: float) -> float:
+            if not vals:
+                return 0.0
+            idx = min(len(vals) - 1, max(0, int(round((len(vals) - 1) * q))))
+            return float(vals[idx])
+
+        short_call_summary = {
+            "total_calls": tot,
+            "short_calls_le_10s": short_cnt,
+            "short_call_ratio_pct": round(100.0 * short_cnt / tot, 2) if tot else 0.0,
+            "mean_duration_s": round(sum(durs) / tot, 2) if tot else 0.0,
+            "p50_duration_s": pct(durs, 0.50),
+            "p90_duration_s": pct(durs, 0.90),
+            "p95_duration_s": pct(durs, 0.95),
+        }
+
+        by_hr: dict[int, list[Any]] = defaultdict(list)
+        by_disp: dict[str, list[Any]] = defaultdict(list)
+        by_ct: dict[str, dict[str, list[Any]]] = defaultdict(lambda: defaultdict(list))
+        by_emp: dict[int, list[Any]] = defaultdict(list)
+        by_camp: dict[int, list[Any]] = defaultdict(list)
+        carriers_seen: set[str] = set()
+
+        for r in rows:
+            dt = _parse_iso(r["start_time"])
+            by_hr[dt.hour].append(r)
+            by_disp[str(r["result_code"])].append(r)
+            bt_hr = _fmt_utc(dt.replace(minute=0, second=0, microsecond=0))
+            car = str(r["carrier"] or "UNKNOWN")
+            carriers_seen.add(car)
+            by_ct[bt_hr][car].append(r)
+            by_emp[int(r["employee_id"])].append(r)
+            if r["campaign_id"] is not None:
+                by_camp[int(r["campaign_id"])].append(r)
+
+        gh_rows = []
+        for hr in sorted(by_hr):
+            items = by_hr[hr]
+            t = len(items)
+            ans = sum(1 for x in items if x["result_code"] == "ANSWERED")
+            con = sum(1 for x in items if x["result_code"] in CONNECTED_RESULTS)
+            tf = sum(1 for x in items if x["result_code"] in TECHNICAL_FAILURE_RESULTS)
+            sh = sum(1 for x in items if int(x["duration"]) <= 10)
+            avg_d = round(sum(float(x["duration"]) for x in items) / t, 2) if t else 0.0
+            asr = round(100.0 * ans / t, 2) if t else 0.0
+            cr = round(100.0 * con / t, 2) if t else 0.0
+            fr = round(100.0 * tf / t, 2) if t else 0.0
+            score = round(max(0.0, 0.45 * asr + 0.30 * cr + 0.15 * min(avg_d / 120.0 * 100.0, 100.0) - 0.50 * fr), 1)
+            gh_rows.append({
+                "hour": hr, "label": f"{hr:02d}:00–{(hr + 1) % 24:02d}:00",
+                "calls_total": t, "calls_answered": ans, "calls_connected": con,
+                "technical_failures": tf, "asr_pct": asr, "connection_rate_pct": cr,
+                "failure_rate_pct": fr, "avg_duration_s": avg_d,
+                "short_call_ratio_pct": round(100.0 * sh / t, 2) if t else 0.0,
+                "golden_score": score,
+            })
+        rank_map = {x["hour"]: idx + 1 for idx, x in enumerate(sorted(gh_rows, key=lambda x: (-x["golden_score"], -x["calls_total"])))}
+        for item in gh_rows:
+            item["rank"] = rank_map[item["hour"]]
+            item["tier"] = "AVOID" if (item["failure_rate_pct"] >= 8.0 or item["golden_score"] < 30.0) else ("GOLDEN" if item["rank"] <= 3 and item["golden_score"] >= 45.0 else ("GOOD" if item["golden_score"] >= 40.0 else "STANDARD"))
+
+        dispositions = []
+        for code, items in sorted(by_disp.items(), key=lambda kv: -len(kv[1])):
+            cnt = len(items)
+            cat = "TECHNICAL_ERROR" if code in TECHNICAL_FAILURE_RESULTS else ("CONNECTED" if code in CONNECTED_RESULTS else "BUSINESS_NON_CONNECT")
+            dispositions.append({
+                "result_code": code, "description": code, "category": cat, "calls": cnt,
+                "share_pct": round(100.0 * cnt / tot, 2) if tot else 0.0,
+                "avg_duration_s": round(sum(float(x["duration"]) for x in items) / cnt, 1) if cnt else 0.0,
+            })
+
+        carrier_trend = {
+            "carriers": sorted(carriers_seen),
+            "points": [
+                {
+                    "bucket_time": bt,
+                    "carriers": {
+                        car: {
+                            "calls_total": len(c_items),
+                            "asr_pct": round(100.0 * sum(1 for x in c_items if x["result_code"] == "ANSWERED") / len(c_items), 2),
+                            "failure_rate_pct": round(100.0 * sum(1 for x in c_items if x["result_code"] in TECHNICAL_FAILURE_RESULTS) / len(c_items), 2),
+                        }
+                        for car, c_items in c_map.items()
+                    },
+                }
+                for bt, c_map in sorted(by_ct.items())
+            ],
+        }
+
+        employees_perf = []
+        for e in emps:
+            items = by_emp.get(int(e["employee_id"]), [])
+            t = len(items)
+            ans = sum(1 for x in items if x["result_code"] == "ANSWERED")
+            con = sum(1 for x in items if x["result_code"] in CONNECTED_RESULTS)
+            tf = sum(1 for x in items if x["result_code"] in TECHNICAL_FAILURE_RESULTS)
+            sh = sum(1 for x in items if int(x["duration"]) <= 10)
+            employees_perf.append({
+                **e, "calls_total": t, "calls_answered": ans,
+                "asr_pct": round(100.0 * ans / t, 2) if t else 0.0,
+                "connection_rate_pct": round(100.0 * con / t, 2) if t else 0.0,
+                "technical_failures": tf,
+                "failure_rate_pct": round(100.0 * tf / t, 2) if t else 0.0,
+                "short_call_ratio_pct": round(100.0 * sh / t, 2) if t else 0.0,
+                "avg_duration_s": round(sum(float(x["duration"]) for x in items) / t, 1) if t else 0.0,
+            })
+
+        camp_rollup = []
+        for c in camps:
+            items = by_camp.get(int(c["campaign_id"]), [])
+            t = len(items)
+            ans = sum(1 for x in items if x["result_code"] == "ANSWERED")
+            con = sum(1 for x in items if x["result_code"] in CONNECTED_RESULTS)
+            tf = sum(1 for x in items if x["result_code"] in TECHNICAL_FAILURE_RESULTS)
+            camp_rollup.append({
+                "campaign_id": int(c["campaign_id"]), "campaign_name": c["campaign_name"], "status": c["status"],
+                "calls_total": t, "asr_pct": round(100.0 * ans / t, 2) if t else 0.0,
+                "connection_rate_pct": round(100.0 * con / t, 2) if t else 0.0,
+                "failure_rate_pct": round(100.0 * tf / t, 2) if t else 0.0,
+                "avg_duration_s": round(sum(float(x["duration"]) for x in items) / t, 1) if t else 0.0,
+            })
+
+        return {
+            "range": {"start": start_iso, "end": end_iso},
+            "short_call_summary": short_call_summary,
+            "golden_hours_matrix": gh_rows,
+            "disposition_breakdown": dispositions,
+            "carrier_trend": carrier_trend,
+            "employee_performance": sorted(employees_perf, key=lambda x: -x["calls_total"]),
+            "campaign_rollup": camp_rollup,
+        }
+
+    def list_campaigns(self, *, status: str | None = None) -> dict[str, Any]:
+        with self._lock:
+            emps = {int(r["employee_id"]): dict(r) for r in self._conn.execute("SELECT * FROM employees").fetchall()}
+            q = "SELECT * FROM campaigns" + (" WHERE status = ?" if status and status != "All" else "") + " ORDER BY campaign_id DESC"
+            c_rows = [dict(r) for r in self._conn.execute(q, ([status] if status and status != "All" else [])).fetchall()]
+            cust_cnt = int(self._conn.execute("SELECT COUNT(*) FROM customers").fetchone()[0])
+            out = []
+            for c in c_rows:
+                cid = int(c["campaign_id"])
+                tgts = self._conn.execute("SELECT status FROM campaign_targets WHERE campaign_id = ?", (cid,)).fetchall()
+                calls = self._conn.execute("SELECT result_code, duration, employee_id, start_time FROM calls_stream WHERE campaign_id = ?", (cid,)).fetchall()
+                t = len(calls)
+                ans = sum(1 for x in calls if x["result_code"] == "ANSWERED")
+                con = sum(1 for x in calls if x["result_code"] in CONNECTED_RESULTS)
+                tf = sum(1 for x in calls if x["result_code"] in TECHNICAL_FAILURE_RESULTS)
+                bf = sum(1 for x in calls if x["result_code"] in BUSINESS_FAILURE_RESULTS)
+                tgt_tot = len(tgts)
+                tgt_done = sum(1 for x in tgts if x["status"] == "done")
+                mgr = emps.get(int(c["manager_id"]), {})
+                cb = emps.get(int(c["created_by"]), {})
+                out.append({
+                    **c,
+                    "manager_name": mgr.get("full_name"), "manager_code": mgr.get("employee_code"),
+                    "created_by_name": cb.get("full_name"),
+                    "targets_total": tgt_tot,
+                    "targets_queued": sum(1 for x in tgts if x["status"] == "queued"),
+                    "targets_in_progress": sum(1 for x in tgts if x["status"] == "in_progress"),
+                    "targets_done": tgt_done,
+                    "targets_failed": sum(1 for x in tgts if x["status"] in ("failed", "declined")),
+                    "target_completion_pct": round(100.0 * tgt_done / tgt_tot, 1) if tgt_tot else 0.0,
+                    "calls_total": t, "calls_answered": ans, "calls_connected": con,
+                    "technical_failures": tf, "business_failures": bf,
+                    "asr_pct": round(100.0 * ans / t, 2) if t else 0.0,
+                    "connection_rate_pct": round(100.0 * con / t, 2) if t else 0.0,
+                    "failure_rate_pct": round(100.0 * tf / t, 2) if t else 0.0,
+                    "avg_duration_s": round(sum(float(x["duration"]) for x in calls) / t, 1) if t else 0.0,
+                    "active_agents": len({int(x["employee_id"]) for x in calls}),
+                    "latest_call_time": max((str(x["start_time"]) for x in calls), default=None),
+                })
+        return {"campaigns": out, "employees": list(emps.values()), "customers_total": cust_cnt, "call_results": []}
+
+    def create_campaign(self, *, campaign_name: str, description: str = "", start_date: str, end_date: str | None = None, status: str = "draft", manager_id: int = 1, created_by: int = 1) -> dict[str, Any]:
+        if status not in {"draft", "running", "paused", "completed", "canceled"}:
+            raise ValueError(f"Unsupported campaign status: {status}")
+        now_iso = _fmt_utc(datetime.now(timezone.utc))
+        with self._lock:
+            cur = self._conn.execute(
+                "INSERT INTO campaigns (campaign_name, description, start_date, end_date, status, manager_id, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (campaign_name.strip(), description.strip() or None, start_date, end_date or None, status, int(manager_id), int(created_by), now_iso),
+            )
+            self._conn.commit()
+            row = self._conn.execute("SELECT * FROM campaigns WHERE campaign_id = ?", (cur.lastrowid,)).fetchone()
+        return dict(row)
+
+    def update_campaign(self, campaign_id: int, *, campaign_name: str | None = None, description: str | None = None, start_date: str | None = None, end_date: str | None = None, status: str | None = None, manager_id: int | None = None) -> dict[str, Any]:
+        updates, args = [], []
+        if campaign_name is not None: updates.append("campaign_name = ?"); args.append(campaign_name.strip())
+        if description is not None: updates.append("description = ?"); args.append(description.strip() or None)
+        if start_date is not None: updates.append("start_date = ?"); args.append(start_date)
+        if end_date is not None: updates.append("end_date = ?"); args.append(end_date or None)
+        if status is not None: updates.append("status = ?"); args.append(status)
+        if manager_id is not None: updates.append("manager_id = ?"); args.append(int(manager_id))
+        if not updates:
+            raise ValueError("No fields provided to update")
+        with self._lock:
+            self._conn.execute(f"UPDATE campaigns SET {', '.join(updates)} WHERE campaign_id = ?", [*args, int(campaign_id)])
+            self._conn.commit()
+            row = self._conn.execute("SELECT * FROM campaigns WHERE campaign_id = ?", (int(campaign_id),)).fetchone()
+            if not row:
+                raise KeyError(f"campaign_id={campaign_id} not found")
+        return dict(row)
+
+    def campaign_detail(self, campaign_id: int) -> dict[str, Any]:
+        listing = self.list_campaigns()
+        camp = next((c for c in listing["campaigns"] if int(c["campaign_id"]) == int(campaign_id)), None)
+        if not camp:
+            raise KeyError(f"campaign_id={campaign_id} not found")
+        with self._lock:
+            calls = [dict(r) for r in self._conn.execute("SELECT * FROM calls_stream WHERE campaign_id = ? ORDER BY start_time DESC", (int(campaign_id),)).fetchall()]
+            emps = {int(r["employee_id"]): dict(r) for r in self._conn.execute("SELECT * FROM employees").fetchall()}
+            custs = {int(r["customer_id"]): dict(r) for r in self._conn.execute("SELECT * FROM customers").fetchall()}
+            tgts = [dict(r) for r in self._conn.execute("SELECT * FROM campaign_targets WHERE campaign_id = ? ORDER BY added_at DESC", (int(campaign_id),)).fetchall()]
+        assigned_ids = {int(t["customer_id"]) for t in tgts}
+        targets = []
+        for t in tgts:
+            cu = custs.get(int(t["customer_id"]), {})
+            c_calls = [x for x in calls if x.get("customer_id") == t["customer_id"]]
+            targets.append({**t, "full_name": cu.get("full_name"), "phone": cu.get("phone"), "email": cu.get("email"), "call_attempts": len(c_calls), "last_call_time": c_calls[0]["start_time"] if c_calls else None, "last_result_code": c_calls[0]["result_code"] if c_calls else None})
+        available = [cu for cid, cu in sorted(custs.items()) if cid not in assigned_ids][:60]
+        by_b: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        by_d: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for x in calls:
+            by_b[_fmt_utc(_floor_15m(_parse_iso(x["start_time"])))].append(x)
+            by_d[str(x["result_code"])].append(x)
+        ts_rows = [
+            {
+                "bucket_time": bt, "calls_total": len(items),
+                "calls_answered": sum(1 for i in items if i["result_code"] == "ANSWERED"),
+                "calls_connected": sum(1 for i in items if i["result_code"] in CONNECTED_RESULTS),
+                "technical_failures": sum(1 for i in items if i["result_code"] in TECHNICAL_FAILURE_RESULTS),
+                "business_failures": sum(1 for i in items if i["result_code"] in BUSINESS_FAILURE_RESULTS),
+                "asr_pct": round(100.0 * sum(1 for i in items if i["result_code"] == "ANSWERED") / len(items), 2),
+                "failure_rate_pct": round(100.0 * sum(1 for i in items if i["result_code"] in TECHNICAL_FAILURE_RESULTS) / len(items), 2),
+                "avg_duration": round(sum(float(i["duration"]) for i in items) / len(items), 1),
+                "n_employees": len({int(i["employee_id"]) for i in items}),
+            }
+            for bt, items in sorted(by_b.items())
+        ]
+        tot_c = len(calls)
+        dispositions = [
+            {
+                "result_code": code, "description": code,
+                "category": "TECHNICAL_ERROR" if code in TECHNICAL_FAILURE_RESULTS else ("CONNECTED" if code in CONNECTED_RESULTS else "BUSINESS_NON_CONNECT"),
+                "calls": len(items), "share_pct": round(100.0 * len(items) / tot_c, 2) if tot_c else 0.0,
+                "avg_duration_s": round(sum(float(i["duration"]) for i in items) / len(items), 1),
+            }
+            for code, items in sorted(by_d.items(), key=lambda kv: -len(kv[1]))
+        ]
+        recent = [
+            {
+                "call_id": x["call_id"], "start_time": x["start_time"], "end_time": x["end_time"],
+                "duration": x["duration"], "carrier": x["carrier"], "result_code": x["result_code"],
+                "is_system_error": x["result_code"] in TECHNICAL_FAILURE_RESULTS,
+                "customer_id": x.get("customer_id"), "customer_name": custs.get(x.get("customer_id") or -1, {}).get("full_name"),
+                "customer_phone": custs.get(x.get("customer_id") or -1, {}).get("phone"),
+                "employee_id": x["employee_id"], "employee_code": emps.get(x["employee_id"], {}).get("employee_code"),
+                "employee_name": emps.get(x["employee_id"], {}).get("full_name"),
+            }
+            for x in calls[:50]
+        ]
+        return {"campaign": camp, "timeseries": ts_rows, "dispositions": dispositions, "targets": targets, "available_customers": available, "recent_calls": recent}
+
+    def upsert_campaign_targets(self, campaign_id: int, *, customer_ids: Sequence[int], status: str = "queued") -> dict[str, Any]:
+        now_iso = _fmt_utc(datetime.now(timezone.utc))
+        ids = sorted({int(c) for c in customer_ids})
+        with self._lock:
+            self._conn.executemany(
+                "INSERT INTO campaign_targets (campaign_id, customer_id, added_at, status) VALUES (?, ?, ?, ?) ON CONFLICT(campaign_id, customer_id) DO UPDATE SET status=excluded.status",
+                [(int(campaign_id), cid, now_iso, status) for cid in ids],
+            )
+            self._conn.commit()
+        return {"campaign_id": int(campaign_id), "assigned": len(ids), "status": status}
+
+    def update_campaign_target_status(self, campaign_id: int, customer_id: int, *, status: str) -> dict[str, Any]:
+        with self._lock:
+            self._conn.execute("UPDATE campaign_targets SET status = ? WHERE campaign_id = ? AND customer_id = ?", (status, int(campaign_id), int(customer_id)))
+            self._conn.commit()
+            row = self._conn.execute("SELECT * FROM campaign_targets WHERE campaign_id = ? AND customer_id = ?", (int(campaign_id), int(customer_id))).fetchone()
+            if not row:
+                raise KeyError(f"target ({campaign_id}, {customer_id}) not found")
+        return dict(row)

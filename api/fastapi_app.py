@@ -104,10 +104,43 @@ class SimulateRequest(BaseModel):
     scenario: Literal["normal", "sip_503_outage", "stuck_bot", "traffic_drop", "campaign_shift_h14"] = "normal"
     outage_carrier: Literal["VIETTEL", "VNPT", "MOBIFONE"] = "VIETTEL"
     hour_override: int | None = Field(default=None, ge=8, le=17)
+    campaign_id: int | None = Field(default=None, ge=1)
 
 
 class GovernanceDecisionRequest(BaseModel):
     action: Literal["PROMOTE", "ROLLBACK"]
+
+
+CampaignStatus = Literal["draft", "running", "paused", "completed", "canceled"]
+TargetStatus = Literal["queued", "in_progress", "done", "failed", "declined"]
+
+
+class CampaignCreateRequest(BaseModel):
+    campaign_name: str = Field(..., min_length=2, max_length=200)
+    description: str = Field(default="", max_length=1000)
+    start_date: str = Field(..., min_length=10, max_length=10)
+    end_date: str | None = Field(default=None, max_length=10)
+    status: CampaignStatus = "draft"
+    manager_id: int = Field(default=1, ge=1)
+    created_by: int = Field(default=1, ge=1)
+
+
+class CampaignUpdateRequest(BaseModel):
+    campaign_name: str | None = Field(default=None, min_length=2, max_length=200)
+    description: str | None = Field(default=None, max_length=1000)
+    start_date: str | None = Field(default=None, min_length=10, max_length=10)
+    end_date: str | None = Field(default=None, max_length=10)
+    status: CampaignStatus | None = None
+    manager_id: int | None = Field(default=None, ge=1)
+
+
+class CampaignTargetsAssignRequest(BaseModel):
+    customer_ids: list[int] = Field(..., min_length=1, max_length=200)
+    status: TargetStatus = "queued"
+
+
+class CampaignTargetStatusRequest(BaseModel):
+    status: TargetStatus
 
 
 RangeParam = Literal["15m", "1h", "6h", "24h", "7d", "30d", "all"]
@@ -203,6 +236,105 @@ def analytics_heatmap(
         ),
         source="analytics_heatmap",
     )
+
+
+@app.get("/api/v1/analytics/business-workbench")
+def analytics_business_workbench(
+    range: RangeParam = Query(default="7d"),
+    start: str | None = Query(default=None),
+    end: str | None = Query(default=None),
+    carrier: str | None = Query(default=None),
+    error_code: str | None = Query(default=None),
+    campaign_id: int | None = Query(default=None, ge=1),
+):
+    return envelope(
+        get_runtime().analytics_business_workbench(
+            range_key=range,
+            start=start,
+            end=end,
+            carrier=carrier,
+            error_code=error_code,
+            campaign_id=campaign_id,
+        ),
+        source="analytics_business_workbench",
+    )
+
+
+@app.get("/api/v1/campaigns")
+def list_campaigns(status: str | None = Query(default=None)):
+    return envelope(get_runtime().list_campaigns(status=status), source="campaigns")
+
+
+@app.post("/api/v1/campaigns")
+def create_campaign(body: CampaignCreateRequest):
+    try:
+        created = get_runtime().create_campaign(
+            campaign_name=body.campaign_name,
+            description=body.description,
+            start_date=body.start_date,
+            end_date=body.end_date,
+            status=body.status,
+            manager_id=body.manager_id,
+            created_by=body.created_by,
+        )
+        return envelope(created, source="campaigns")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.patch("/api/v1/campaigns/{campaign_id}")
+def update_campaign(campaign_id: int, body: CampaignUpdateRequest):
+    try:
+        updated = get_runtime().update_campaign(
+            campaign_id,
+            campaign_name=body.campaign_name,
+            description=body.description,
+            start_date=body.start_date,
+            end_date=body.end_date,
+            status=body.status,
+            manager_id=body.manager_id,
+        )
+        return envelope(updated, source="campaigns")
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/v1/campaigns/{campaign_id}")
+def get_campaign_detail(campaign_id: int):
+    try:
+        return envelope(get_runtime().campaign_detail(campaign_id), source="campaigns")
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.post("/api/v1/campaigns/{campaign_id}/targets")
+def assign_campaign_targets(campaign_id: int, body: CampaignTargetsAssignRequest):
+    try:
+        return envelope(
+            get_runtime().upsert_campaign_targets(
+                campaign_id, customer_ids=body.customer_ids, status=body.status
+            ),
+            source="campaign_targets",
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.patch("/api/v1/campaigns/{campaign_id}/targets/{customer_id}")
+def update_campaign_target(campaign_id: int, customer_id: int, body: CampaignTargetStatusRequest):
+    try:
+        return envelope(
+            get_runtime().update_campaign_target_status(campaign_id, customer_id, status=body.status),
+            source="campaign_targets",
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.get("/api/v1/anomalies")
@@ -358,6 +490,7 @@ def pipeline_simulate(body: SimulateRequest):
         bucket_start=bucket_start,
         scenario=body.scenario,
         outage_carrier=body.outage_carrier,
+        campaign_id=body.campaign_id,
     )
     result = rt.ingest_and_aggregate(cdrs)
     return envelope({"scenario": body.scenario, "generated_cdrs": len(cdrs), **result}, source="pipeline_v2_ingest")

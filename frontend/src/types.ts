@@ -2,6 +2,7 @@ export type NavPage =
   | 'overview'
   | 'carriers'
   | 'analytics'
+  | 'campaigns'
   | 'anomalies'
   | 'logs'
   | 'incidents'
@@ -225,6 +226,164 @@ export interface DurationAnalyticsData {
   }
   hourly: Record<string, { calls_total: number; technical_failures: number; technical_failure_rate: number | null }>
   golden_hour: { top_hours: number[]; method: string; hours: Array<{ hour: number; calls_total: number; technical_failure_rate: number | null }> }
+}
+
+export interface GoldenHourSlot {
+  hour: number
+  label: string
+  calls_total: number
+  calls_answered: number
+  calls_connected: number
+  technical_failures: number
+  asr_pct: number
+  connection_rate_pct: number
+  failure_rate_pct: number
+  avg_duration_s: number
+  short_call_ratio_pct: number
+  golden_score: number
+  rank: number
+  tier: 'GOLDEN' | 'GOOD' | 'STANDARD' | 'AVOID'
+}
+
+export interface DispositionRow {
+  result_code: string
+  description: string
+  category: 'CONNECTED' | 'BUSINESS_NON_CONNECT' | 'TECHNICAL_ERROR'
+  calls: number
+  share_pct: number
+  avg_duration_s: number
+}
+
+export interface EmployeePerfRow {
+  employee_id: number
+  employee_code: string
+  full_name: string
+  position: string
+  status: string
+  calls_total: number
+  calls_answered: number
+  asr_pct: number
+  connection_rate_pct: number
+  technical_failures: number
+  failure_rate_pct: number
+  short_call_ratio_pct: number
+  avg_duration_s: number
+}
+
+export interface BusinessWorkbenchData {
+  range: { start: string; end: string }
+  short_call_summary: {
+    total_calls: number
+    short_calls_le_10s: number
+    short_call_ratio_pct: number
+    mean_duration_s: number
+    p50_duration_s: number
+    p90_duration_s: number
+    p95_duration_s: number
+  }
+  golden_hours_matrix: GoldenHourSlot[]
+  disposition_breakdown: DispositionRow[]
+  carrier_trend: {
+    carriers: string[]
+    points: Array<{
+      bucket_time: string
+      carriers: Record<string, { calls_total: number; asr_pct: number; failure_rate_pct: number }>
+    }>
+  }
+  employee_performance: EmployeePerfRow[]
+  campaign_rollup: Array<{
+    campaign_id: number
+    campaign_name: string
+    status: string
+    calls_total: number
+    asr_pct: number
+    connection_rate_pct: number
+    failure_rate_pct: number
+    avg_duration_s: number
+  }>
+}
+
+export interface CampaignItem {
+  campaign_id: number
+  campaign_name: string
+  description: string | null
+  start_date: string
+  end_date: string | null
+  status: 'draft' | 'running' | 'paused' | 'completed' | 'canceled'
+  manager_id: number
+  created_by: number
+  created_at: string
+  manager_name: string | null
+  manager_code: string | null
+  created_by_name: string | null
+  targets_total: number
+  targets_queued: number
+  targets_in_progress: number
+  targets_done: number
+  targets_failed: number
+  target_completion_pct: number
+  calls_total: number
+  calls_answered: number
+  calls_connected: number
+  technical_failures: number
+  business_failures: number
+  asr_pct: number
+  connection_rate_pct: number
+  failure_rate_pct: number
+  avg_duration_s: number
+  active_agents: number
+  latest_call_time: string | null
+}
+
+export interface CampaignsListResponse {
+  campaigns: CampaignItem[]
+  employees: Array<{ employee_id: number; employee_code: string; full_name: string; position: string; status: string }>
+  customers_total: number
+  call_results: Array<{ result_id: number; result_code: string; description: string; is_system_error: boolean }>
+}
+
+export interface CampaignDetailData {
+  campaign: CampaignItem
+  timeseries: Array<{
+    bucket_time: string
+    calls_total: number
+    calls_answered: number
+    calls_connected: number
+    technical_failures: number
+    business_failures: number
+    asr_pct: number
+    failure_rate_pct: number
+    avg_duration: number
+    n_employees: number
+  }>
+  dispositions: DispositionRow[]
+  targets: Array<{
+    customer_id: number
+    full_name: string
+    phone: string
+    email: string | null
+    status: 'queued' | 'in_progress' | 'done' | 'failed' | 'declined'
+    added_at: string
+    call_attempts: number
+    last_call_time: string | null
+    last_result_code: string | null
+  }>
+  available_customers: Array<{ customer_id: number; full_name: string; phone: string; email: string | null }>
+  recent_calls: Array<{
+    call_id: number
+    start_time: string
+    end_time: string | null
+    duration: number
+    carrier: string
+    result_code: string
+    is_system_error: boolean
+    customer_id: number | null
+    customer_name: string | null
+    customer_phone: string | null
+    employee_id: number
+    employee_code: string | null
+    employee_name: string | null
+  }>
 }
 
 export interface DetectorInfo {

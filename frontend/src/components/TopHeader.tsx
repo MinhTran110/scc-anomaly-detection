@@ -7,13 +7,14 @@ const PAGE_TITLES: Record<NavPage, { section: string; title: string }> = {
   overview: { section: 'Monitoring', title: '01. Overview' },
   carriers: { section: 'Monitoring', title: '02. Carriers' },
   analytics: { section: 'Monitoring', title: '03. Analytics' },
-  anomalies: { section: 'Investigation', title: '04. Anomalies' },
-  logs: { section: 'Investigation', title: '05. Logs & Traces' },
-  incidents: { section: 'Investigation', title: '06. Incidents' },
-  'ml-drift': { section: 'Intelligence', title: '07. ML & Drift' },
-  'data-quality': { section: 'Platform', title: '08. Data Quality' },
-  'system-health': { section: 'Platform', title: '09. System Health' },
-  settings: { section: 'Platform', title: '10. Settings' },
+  campaigns: { section: 'Monitoring', title: '04. Campaigns' },
+  anomalies: { section: 'Investigation', title: '05. Anomalies' },
+  logs: { section: 'Investigation', title: '06. Logs & Traces' },
+  incidents: { section: 'Investigation', title: '07. Incidents' },
+  'ml-drift': { section: 'Intelligence', title: '08. ML & Drift' },
+  'data-quality': { section: 'Platform', title: '09. Data Quality' },
+  'system-health': { section: 'Platform', title: '10. System Health' },
+  settings: { section: 'Platform', title: '11. Settings' },
 }
 
 export function TopHeader({
