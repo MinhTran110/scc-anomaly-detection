@@ -32,10 +32,22 @@ export function DataQualityPage() {
         </div>
         <div className="kpi-card">
           <div className="kpi-head"><span>Raw ↔ Aggregate Reconcile</span></div>
-          <strong className={dq.reconciliation.mismatch_count === 0 ? 'c-green' : 'c-red'}>
+          <strong
+            className={
+              dq.reconciliation.status === 'MATCH'
+                ? 'c-green'
+                : dq.reconciliation.status === 'SYNCING'
+                ? 'c-amber'
+                : 'c-red'
+            }
+          >
             {dq.reconciliation.status}
           </strong>
-          <small className="muted">{dq.reconciliation.mismatch_count} mismatches across {dq.reconciliation.agg_buckets} buckets</small>
+          <small className="muted">
+            {dq.reconciliation.status === 'SYNCING'
+              ? `${dq.reconciliation.syncing_count ?? 1} in-flight bucket(s) syncing · 0 closed drift`
+              : `${dq.reconciliation.closed_mismatch_count ?? dq.reconciliation.mismatch_count} closed mismatches across ${dq.reconciliation.agg_buckets} buckets`}
+          </small>
         </div>
         <div className="kpi-card">
           <div className="kpi-head"><span>Imputed Buckets</span></div>
@@ -77,7 +89,8 @@ export function DataQualityPage() {
             <div className="kv-row"><span>Freshness Lag (wall clock − latest event)</span><b>{dq.freshness_lag_seconds != null ? `${dq.freshness_lag_seconds.toLocaleString()}s` : '—'}</b></div>
             <div className="kv-row"><span>Raw Buckets Observed</span><b>{dq.reconciliation.raw_buckets}</b></div>
             <div className="kv-row"><span>Aggregated Non-Imputed Buckets</span><b>{dq.reconciliation.agg_buckets}</b></div>
-            <div className="kv-row"><span>Bidirectional Reconciliation Mismatches</span><b className={dq.reconciliation.mismatch_count === 0 ? 'c-green' : 'c-red'}>{dq.reconciliation.mismatch_count}</b></div>
+            <div className="kv-row"><span>In-Flight / Queued Buckets (Syncing)</span><b className={(dq.reconciliation.syncing_count ?? 0) > 0 ? 'c-amber' : ''}>{dq.reconciliation.syncing_count ?? 0}</b></div>
+            <div className="kv-row"><span>Closed Bucket Reconciliation Mismatches</span><b className={(dq.reconciliation.closed_mismatch_count ?? dq.reconciliation.mismatch_count) === 0 ? 'c-green' : 'c-red'}>{dq.reconciliation.closed_mismatch_count ?? dq.reconciliation.mismatch_count}</b></div>
           </div>
         </section>
       </div>

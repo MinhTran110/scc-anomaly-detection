@@ -56,8 +56,8 @@ export function Sidebar({
         <div className="brand-mark">S</div>
         {!collapsed && (
           <div className="brand-text">
-            <b>SCC OBSERVABILITY</b>
-            <span>ANOMALY & AIOPS</span>
+            <b>SCC CALL MONITOR</b>
+            <span>OUTBOUND ANOMALY OPS</span>
           </div>
         )}
         <button

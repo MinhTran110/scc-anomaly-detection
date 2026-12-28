@@ -33,7 +33,7 @@ export function TopHeader({
     <header className="top-header">
       <div className="breadcrumb-wrap">
         <div className="breadcrumb">
-          <span>SCC Platform</span>
+          <span>SCC Call Monitor</span>
           <span>/</span>
           <span>{meta.section}</span>
           <span>/</span>
@@ -57,8 +57,26 @@ export function TopHeader({
           </span>
         )}
         {health && (
-          <span className={health.reconciliation.mismatch_count === 0 ? 'pill blue' : 'pill red'}>
+          <span
+            className={
+              health.reconciliation.status === 'MATCH'
+                ? 'pill blue'
+                : health.reconciliation.status === 'SYNCING'
+                ? 'pill amber'
+                : 'pill red'
+            }
+            title={
+              health.reconciliation.status === 'MATCH'
+                ? 'All raw CDR buckets match 15m SQL aggregation 100%'
+                : health.reconciliation.status === 'SYNCING'
+                ? `Live stream is aggregating ${health.reconciliation.syncing_count ?? 1} in-flight/queued 15m bucket(s); 0 closed bucket mismatches`
+                : `${health.reconciliation.closed_mismatch_count ?? health.reconciliation.mismatch_count} closed historical bucket(s) drifted from raw CDRs`
+            }
+          >
             Reconcile: {health.reconciliation.status}
+            {health.reconciliation.status === 'SYNCING' && (health.reconciliation.syncing_count ?? 0) > 0
+              ? ` (${health.reconciliation.syncing_count})`
+              : ''}
           </span>
         )}
         <span className="pill gray" title="Active display timezone">

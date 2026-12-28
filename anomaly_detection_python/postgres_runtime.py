@@ -373,25 +373,55 @@ class PostgresRuntimeAdapter:
                     """,
                     (list(TECHNICAL_FAILURE_RESULTS),),
                 )
-                mismatches = [
+                all_mismatches = [
                     {"bucket_time": _fmt_utc(r[0]), "raw": [r[1], r[3]], "agg": [r[2], r[4]]}
                     for r in cur.fetchall()
                 ]
                 cur.execute(
                     """
-                    SELECT COUNT(DISTINCT date_trunc('hour', start_time) + floor(extract(minute FROM start_time)/15)*interval '15 min')
+                    SELECT
+                        COUNT(DISTINCT date_trunc('hour', start_time) + floor(extract(minute FROM start_time)/15)*interval '15 min'),
+                        MAX(date_trunc('hour', start_time) + floor(extract(minute FROM start_time)/15)*interval '15 min')
                     FROM public.calls_stream WHERE start_time IS NOT NULL
                     """
                 )
-                raw_b = int(cur.fetchone()[0])
+                row_raw = cur.fetchone()
+                raw_b = int(row_raw[0] or 0)
+                latest_raw_bucket = _fmt_utc(row_raw[1]) if row_raw[1] is not None else None
                 cur.execute("SELECT COUNT(*) FROM public.call_timeseries WHERE is_imputed = false")
                 agg_b = int(cur.fetchone()[0])
+                queued_buckets: set[str] = set()
+                try:
+                    cur.execute(
+                        "SELECT bucket_time FROM public.aggregate_rebuild_queue WHERE status IN ('PENDING', 'PROCESSING')"
+                    )
+                    queued_buckets = {_fmt_utc(r[0]) for r in cur.fetchall() if r[0] is not None}
+                except Exception:
+                    queued_buckets = set()
+
+        in_flight = [
+            m for m in all_mismatches
+            if m["bucket_time"] == latest_raw_bucket or m["bucket_time"] in queued_buckets
+        ]
+        closed_mismatches = [
+            m for m in all_mismatches
+            if m["bucket_time"] != latest_raw_bucket and m["bucket_time"] not in queued_buckets
+        ]
+        if closed_mismatches:
+            status = "MISMATCH"
+        elif in_flight:
+            status = "SYNCING"
+        else:
+            status = "MATCH"
+
         return {
-            "status": "MATCH" if not mismatches else "MISMATCH",
+            "status": status,
             "raw_buckets": raw_b,
             "agg_buckets": agg_b,
-            "mismatch_count": len(mismatches),
-            "sample_mismatches": mismatches[:10],
+            "mismatch_count": len(all_mismatches),
+            "closed_mismatch_count": len(closed_mismatches),
+            "syncing_count": len(in_flight),
+            "sample_mismatches": all_mismatches[:10],
         }
 
     def summary(

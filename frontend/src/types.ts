@@ -55,7 +55,14 @@ export interface HealthData {
     open_incidents?: number
     total_episodes?: number
   }
-  reconciliation: { status: string; raw_buckets: number; agg_buckets: number; mismatch_count: number }
+  reconciliation: {
+    status: string
+    raw_buckets: number
+    agg_buckets: number
+    mismatch_count: number
+    closed_mismatch_count?: number
+    syncing_count?: number
+  }
 }
 
 export interface SummaryData {
@@ -553,7 +560,15 @@ export interface DataQualityData {
   imputed_buckets: number
   total_buckets: number
   provenance_coverage_pct: number
-  reconciliation: { status: string; raw_buckets: number; agg_buckets: number; mismatch_count: number; sample_mismatches: unknown[] }
+  reconciliation: {
+    status: string
+    raw_buckets: number
+    agg_buckets: number
+    mismatch_count: number
+    closed_mismatch_count?: number
+    syncing_count?: number
+    sample_mismatches: unknown[]
+  }
   latest_event_time: string | null
   latest_aggregate_time: string | null
   freshness_lag_seconds: number | null
@@ -573,5 +588,12 @@ export interface SystemHealthData {
     last_heartbeat: string | null
     detail: string
   }>
-  reconciliation: { status: string; raw_buckets: number; agg_buckets: number; mismatch_count: number }
+  reconciliation: {
+    status: string
+    raw_buckets: number
+    agg_buckets: number
+    mismatch_count: number
+    closed_mismatch_count?: number
+    syncing_count?: number
+  }
 }
