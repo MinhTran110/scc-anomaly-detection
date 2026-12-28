@@ -212,6 +212,9 @@ services:
       KNOWLEDGE_NEO4J_PASSWORD: "${NEO4J_PASSWORD:-scc_neo4j_pass}"
       KNOWLEDGE_NEO4J_DATABASE: "${NEO4J_DATABASE:-neo4j}"
       KNOWLEDGE_INGEST_DIRS: "/workspace/docs,/workspace/scc-docs"
+      OPENROUTER_API_KEY: "${OPENROUTER_API_KEY:-}"
+      OPENROUTER_MODEL: "${OPENROUTER_MODEL:-openrouter/free}"
+      OPENROUTER_API_BASE: "${OPENROUTER_API_BASE:-https://openrouter.ai/api/v1}"
       LITELLM_BASE_URL: "${LITELLM_BASE_URL:-http://host.docker.internal:4000/v1}"
       LITELLM_API_KEY: "${LITELLM_API_KEY:-}"
       LITELLM_MODEL: "${LITELLM_MODEL:-scc-assistant}"
@@ -244,9 +247,9 @@ services:
       - "4000:4000"
     environment:
       LITELLM_MASTER_KEY: "${LITELLM_MASTER_KEY:-sk-scc-local-dev}"
+      OPENROUTER_API_KEY: "${OPENROUTER_API_KEY:-}"
       GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
       OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
-      OLLAMA_API_BASE: "${OLLAMA_API_BASE:-http://host.docker.internal:11434}"
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
