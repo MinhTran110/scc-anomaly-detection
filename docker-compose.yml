@@ -223,6 +223,7 @@ services:
       - "host.docker.internal:host-gateway"
     volumes:
       - ./README.md:/workspace/scc-docs/README.md:ro
+      - ./SYSTEM_CHANGE_REPORT.md:/workspace/scc-docs/SYSTEM_CHANGE_REPORT.md:ro
       - ./docs:/workspace/scc-docs/docs:ro
       - chatbot_knowledge_data:/workspace/.data
     depends_on:

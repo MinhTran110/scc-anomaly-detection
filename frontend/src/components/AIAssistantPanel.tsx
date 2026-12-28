@@ -1,19 +1,29 @@
-import React, { useEffect, useRef, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
+import ReactMarkdown from 'react-markdown'
+import remarkGfm from 'remark-gfm'
 import {
   Bot,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Copy,
   Database,
   ExternalLink,
+  FileText,
+  Info,
   Maximize2,
   Minimize2,
   Network,
   RotateCcw,
   Send,
   Sparkles,
+  Square,
   X,
 } from 'lucide-react'
 import { useFilters } from '../context/FilterContext'
 
 type EvidenceItem = Record<string, unknown>
+type SourceKind = 'all' | 'live' | 'graph' | 'doc' | 'notes'
 
 interface ChatResponseMeta {
   evidence: EvidenceItem[]
@@ -25,6 +35,7 @@ interface ChatTurn {
   role: 'user' | 'assistant'
   content: string
   meta?: ChatResponseMeta
+  latencyMs?: number
 }
 
 interface ChatbotHealth {
@@ -37,50 +48,150 @@ interface ChatbotHealth {
 }
 
 const STARTER_PROMPTS = [
-  'Giải thích 503_CONGESTION và quy trình SOP xử lý P1 cho VIETTEL',
-  'Tóm tắt tình hình lưu lượng, lỗi SIP và các sự cố đang mở hiện tại',
-  'Luồng Redis Stream → Stream Worker → Shadow ML (1m/5m/15m, HST, ADWIN) hoạt động thế nào?',
-  'Sự khác nhau giữa 429_TOO_MANY_REQUESTS và 408_REQUEST_TIMEOUT là gì?',
+  { tag: 'SIP & SOP', text: 'Giải thích 503_CONGESTION và quy trình SOP xử lý P1 cho VIETTEL' },
+  { tag: 'Live NOC', text: 'Tóm tắt tình hình lưu lượng, lỗi SIP theo nhà mạng và sự cố đang mở hiện tại' },
+  { tag: 'Shadow ML', text: 'Hệ thống Early Warning 1m/5m/15m, HST, AD2 và ADWIN đang hoạt động như thế nào?' },
+  { tag: 'Campaigns & DQ', text: 'Kiểm tra tiến độ chiến dịch, đối soát dữ liệu và Redis DLQ hiện tại' },
 ]
 
-function renderFormattedText(text: string): React.ReactNode {
-  const lines = text.split('\n')
-  return lines.map((raw, i) => {
-    const line = raw.trimEnd()
-    if (!line.trim()) return <div key={i} style={{ height: 6 }} />
-    if (line.startsWith('### ')) {
-      return <h4 key={i} className="ai-md-h4">{line.slice(4)}</h4>
-    }
-    if (line.startsWith('## ')) {
-      return <h3 key={i} className="ai-md-h3">{line.slice(3)}</h3>
-    }
-    if (line.startsWith('> ')) {
-      return <blockquote key={i} className="ai-md-quote">{renderInline(line.slice(2))}</blockquote>
-    }
-    if (line.startsWith('- ') || line.startsWith('* ')) {
-      return <div key={i} className="ai-md-li">• {renderInline(line.slice(2))}</div>
-    }
-    return <p key={i} className="ai-md-p">{renderInline(line)}</p>
-  })
-}
-
-function renderInline(line: string): React.ReactNode {
-  const parts = line.split(/(\*\*[^*]+\*\*|`[^`]+`|\*[^*]+\*)/g)
-  return parts.map((part, idx) => {
-    if (part.startsWith('**') && part.endsWith('**')) return <strong key={idx}>{part.slice(2, -2)}</strong>
-    if (part.startsWith('`') && part.endsWith('`')) return <code key={idx}>{part.slice(1, -1)}</code>
-    if (part.startsWith('*') && part.endsWith('*')) return <em key={idx}>{part.slice(1, -1)}</em>
-    return <React.Fragment key={idx}>{part}</React.Fragment>
-  })
-}
-
-function sourceTag(item: EvidenceItem): { label: string; cls: string } {
+function classifySource(item: EvidenceItem): { kind: 'live' | 'graph' | 'doc'; label: string; cls: string } {
   const src = String(item.source ?? item.source_uri ?? '')
-  if (src.startsWith('scc_live_api') || src.startsWith('/api/v1/')) return { label: 'LIVE SQL', cls: 'green' }
-  if (src.startsWith('neo4j_') || String(item.retrieval ?? '').includes('graph') || String(item.retrieval ?? '').startsWith('get_')) {
-    return { label: 'NEO4J GRAPH', cls: 'purple' }
+  const ret = String(item.retrieval ?? '')
+  if (src.startsWith('scc_live_api') || src.startsWith('/api/v1/') || ret.includes('live_metrics')) {
+    return { kind: 'live', label: 'LIVE SQL', cls: 'green' }
   }
-  return { label: 'KNOWLEDGE DOC', cls: 'blue' }
+  if (src.startsWith('neo4j_') || ret.includes('graph') || ret.startsWith('get_')) {
+    return { kind: 'graph', label: 'NEO4J GRAPH', cls: 'purple' }
+  }
+  return { kind: 'doc', label: 'DOC', cls: 'blue' }
+}
+
+function EvidenceDrawer({ meta }: { meta: ChatResponseMeta }) {
+  const [open, setOpen] = useState(false)
+  const [tab, setTab] = useState<SourceKind>('all')
+  const [expandedRow, setExpandedRow] = useState<number | null>(null)
+
+  const counts = useMemo(() => {
+    let live = 0
+    let graph = 0
+    let doc = 0
+    for (const ev of meta.evidence) {
+      const k = classifySource(ev).kind
+      if (k === 'live') live += 1
+      else if (k === 'graph') graph += 1
+      else doc += 1
+    }
+    return { all: meta.evidence.length, live, graph, doc, notes: meta.limitations.length }
+  }, [meta])
+
+  const filtered = useMemo(() => {
+    return meta.evidence
+      .map((item, idx) => ({ item, idx, meta: classifySource(item) }))
+      .filter((entry) => tab === 'all' || entry.meta.kind === tab)
+  }, [meta.evidence, tab])
+
+  return (
+    <div className="ai-sources-block">
+      <button
+        type="button"
+        className="ai-sources-toggle"
+        onClick={() => setOpen((v) => !v)}
+        aria-expanded={open}
+      >
+        <span className="ai-sources-toggle-left">
+          {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+          <span>Sources ({counts.all})</span>
+          <span className="ai-count-chip green">SQL {counts.live}</span>
+          <span className="ai-count-chip purple">Graph {counts.graph}</span>
+          <span className="ai-count-chip blue">Docs {counts.doc}</span>
+        </span>
+        <span className="muted" style={{ fontSize: 10.5 }}>
+          {meta.provenance.length} provenance
+        </span>
+      </button>
+
+      {open && (
+        <div className="ai-sources-drawer">
+          <div className="ai-sources-tabs">
+            {([
+              ['all', `All (${counts.all})`],
+              ['live', `Live SQL (${counts.live})`],
+              ['graph', `Neo4j (${counts.graph})`],
+              ['doc', `Docs (${counts.doc})`],
+              ['notes', `Notes (${counts.notes})`],
+            ] as const).map(([key, label]) => (
+              <button
+                key={key}
+                type="button"
+                className={`ai-src-tab ${tab === key ? 'active' : ''}`}
+                onClick={() => {
+                  setTab(key)
+                  setExpandedRow(null)
+                }}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+
+          <div className="ai-sources-scroll">
+            {tab === 'notes' ? (
+              meta.limitations.length === 0 ? (
+                <div className="muted" style={{ padding: '8px 10px', fontSize: 11.5 }}>
+                  No limitations or warnings recorded.
+                </div>
+              ) : (
+                <div className="ai-notes-list">
+                  {meta.limitations.map((note, idx) => (
+                    <div key={idx} className="ai-note-row">
+                      <Info size={12} style={{ flexShrink: 0, marginTop: 2 }} />
+                      <span>{note}</span>
+                    </div>
+                  ))}
+                </div>
+              )
+            ) : filtered.length === 0 ? (
+              <div className="muted" style={{ padding: '8px 10px', fontSize: 11.5 }}>
+                No sources in this category.
+              </div>
+            ) : (
+              filtered.map(({ item, idx, meta: tag }) => {
+                const isExp = expandedRow === idx
+                const title = String(item.title ?? item.entity_id ?? `Evidence #${idx + 1}`)
+                const uri = String(item.source_uri ?? item.source ?? item.chunk_id ?? 'unknown')
+                const excerpt = String(item.excerpt ?? JSON.stringify(item.entity ?? item))
+                const status = String((item.provenance as Record<string, unknown> | undefined)?.status ?? item.status ?? 'verified')
+                return (
+                  <div key={idx} className={`ai-acc-row ${isExp ? 'open' : ''}`}>
+                    <button
+                      type="button"
+                      className="ai-acc-head"
+                      onClick={() => setExpandedRow(isExp ? null : idx)}
+                    >
+                      <span className="ai-acc-index">[{String(idx + 1).padStart(2, '0')}]</span>
+                      <span className="ai-acc-title" title={title}>{title}</span>
+                      <span className={`ai-count-chip ${tag.cls}`}>{tag.label}</span>
+                      {isExp ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                    </button>
+                    {isExp && (
+                      <div className="ai-acc-body">
+                        <p className="ai-acc-excerpt">{excerpt}</p>
+                        <div className="ai-acc-meta">
+                          <span>URI: <code>{uri}</code></span>
+                          {Boolean(item.chunk_id) && <span>Chunk: <code>{String(item.chunk_id)}</code></span>}
+                          <span>Status: <code>{status}</code></span>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )
+              })
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  )
 }
 
 export function AIAssistantPanel() {
@@ -90,9 +201,11 @@ export function AIAssistantPanel() {
   const [messages, setMessages] = useState<ChatTurn[]>([])
   const [input, setInput] = useState('')
   const [busy, setBusy] = useState(false)
+  const [stageLabel, setStageLabel] = useState('')
   const [error, setError] = useState('')
-  const [openEvidenceIdx, setOpenEvidenceIdx] = useState<number | null>(null)
+  const [copiedIdx, setCopiedIdx] = useState<number | null>(null)
   const scrollRef = useRef<HTMLDivElement | null>(null)
+  const abortRef = useRef<AbortController | null>(null)
 
   useEffect(() => {
     if (!aiOpen) return
@@ -108,10 +221,31 @@ export function AIAssistantPanel() {
     }
   }, [messages, busy])
 
+  const stopGeneration = () => {
+    abortRef.current?.abort()
+    abortRef.current = null
+    setBusy(false)
+    setStageLabel('')
+  }
+
+  const copyAnswer = async (text: string, idx: number) => {
+    try {
+      await navigator.clipboard.writeText(text)
+      setCopiedIdx(idx)
+      window.setTimeout(() => setCopiedIdx((cur) => (cur === idx ? null : cur)), 1800)
+    } catch {
+      /* clipboard permission denied */
+    }
+  }
+
   const sendMessage = async (textOverride?: string) => {
     const question = (textOverride ?? input).trim()
     if (!question || busy) return
+    const controller = new AbortController()
+    abortRef.current = controller
+    const t0 = performance.now()
     setBusy(true)
+    setStageLabel('Retrieving Live SQL + Neo4j Graph + Runbooks…')
     setError('')
     setInput('')
 
@@ -134,6 +268,7 @@ export function AIAssistantPanel() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ message: question, history: historyPayload, pageContext }),
+        signal: controller.signal,
       })
       if (!response.ok || !response.body) {
         const raw = await response.text()
@@ -183,6 +318,7 @@ export function AIAssistantPanel() {
               provenance: frame.provenance ?? [],
               limitations: frame.limitations ?? [],
             }
+            setStageLabel(`Synthesizing answer from ${meta.evidence.length} grounded sources…`)
           }
           if (frame.type === 'delta') {
             answer += frame.content ?? ''
@@ -198,13 +334,18 @@ export function AIAssistantPanel() {
         drainFrames()
       }
       drainFrames()
-      const finalTurn: ChatTurn = { role: 'assistant', content: answer || 'No response generated.', meta }
-      setMessages([...baseMessages, finalTurn])
-      setOpenEvidenceIdx(baseMessages.length)
+      const latencyMs = Math.round(performance.now() - t0)
+      setMessages([...baseMessages, { role: 'assistant', content: answer || 'No response generated.', meta, latencyMs }])
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e))
+      if ((e as { name?: string })?.name === 'AbortError') {
+        setError('Generation stopped by user.')
+      } else {
+        setError(e instanceof Error ? e.message : String(e))
+      }
     } finally {
+      abortRef.current = null
       setBusy(false)
+      setStageLabel('')
     }
   }
 
@@ -234,16 +375,23 @@ export function AIAssistantPanel() {
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
             <div className="ai-avatar-badge"><Sparkles size={15} /></div>
             <div>
-              <h3 style={{ margin: 0, fontSize: 15 }}>SCC AI Assistant</h3>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                <h3 style={{ margin: 0, fontSize: 14.5, fontWeight: 600 }}>SCC AI Assistant</h3>
+                <span className="ai-readonly-tag">READ-ONLY</span>
+              </div>
               <div className="muted" style={{ fontSize: 11 }}>
-                Read-Only · Retrieval-First GraphRAG + Live SQL Telemetry
+                Retrieval-First GraphRAG · Live SQL + Neo4j
               </div>
             </div>
           </div>
           <div style={{ display: 'flex', gap: 6 }}>
             <button
               className="btn sm"
-              onClick={() => { setMessages([]); setError(''); setOpenEvidenceIdx(null) }}
+              onClick={() => {
+                stopGeneration()
+                setMessages([])
+                setError('')
+              }}
               title="New conversation"
             >
               <RotateCcw size={13} />
@@ -251,7 +399,7 @@ export function AIAssistantPanel() {
             <button
               className="btn sm"
               onClick={() => setExpanded((v) => !v)}
-              title={expanded ? 'Compact side panel' : 'Expand workspace'}
+              title={expanded ? 'Compact side panel' : 'Expand investigation workspace'}
             >
               {expanded ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
             </button>
@@ -268,8 +416,8 @@ export function AIAssistantPanel() {
           <span className={`pill ${sccReady ? 'green' : 'amber'}`} title="Live read-only connection to FastAPI v2">
             <Database size={11} /> Live SCC: {sccReady ? 'ON' : 'OFF'}
           </span>
-          <span className={`pill ${llmReady ? 'blue' : 'amber'}`} title="LiteLLM reasoning status">
-            <Bot size={11} /> {llmReady ? `LLM: ${health?.dependencies?.litellm?.model ?? 'ready'}` : 'Grounded Mode'}
+          <span className={`pill ${llmReady ? 'blue' : 'amber'}`} title="Configured LLM model">
+            <Bot size={11} /> {llmReady ? `${health?.dependencies?.litellm?.model ?? 'ready'}` : 'Grounded Mode'}
           </span>
           <a
             href="http://localhost:7474"
@@ -285,18 +433,18 @@ export function AIAssistantPanel() {
 
         <div className="ai-context-bar">
           <span className="muted" style={{ fontSize: 11 }}>
-            Context: <b>{page}</b> · Range <code>{appliedFilters.range}</code>
+            Scope: <b>{page}</b> · <code>{appliedFilters.range}</code>
             {(aiContext?.carrier || (appliedFilters.carrier !== 'All' && appliedFilters.carrier)) && (
-              <> · Carrier <code>{aiContext?.carrier ?? appliedFilters.carrier}</code></>
+              <> · <code>{aiContext?.carrier ?? appliedFilters.carrier}</code></>
             )}
             {(aiContext?.errorCode || (appliedFilters.errorCode !== 'All' && appliedFilters.errorCode)) && (
-              <> · Error <code>{aiContext?.errorCode ?? appliedFilters.errorCode}</code></>
+              <> · <code>{aiContext?.errorCode ?? appliedFilters.errorCode}</code></>
             )}
             {aiContext?.summary && <> · <b>{aiContext.summary}</b></>}
           </span>
           {aiContext && (
             <button className="btn sm" style={{ padding: '2px 6px', fontSize: 10 }} onClick={() => setAiContext(null)}>
-              Clear Focus
+              Clear
             </button>
           )}
         </div>
@@ -304,13 +452,20 @@ export function AIAssistantPanel() {
         <div className="ai-messages" ref={scrollRef}>
           {messages.length === 0 && (
             <div className="ai-welcome">
-              <p className="muted" style={{ fontSize: 12.5, marginTop: 0 }}>
-                Hỏi về mã lỗi SIP, hiệu suất nhà mạng, sự cố đang mở, SOP xử lý P1/P2 hoặc kiến trúc pipeline. Mọi câu trả lời đều truy xuất <b>Live SQL + Neo4j Graph + Runbook</b> trước khi tổng hợp.
-              </p>
+              <div className="ai-welcome-banner">
+                <FileText size={15} className="c-blue" />
+                <div>
+                  <b>Evidence-First NOC &amp; Analytics Copilot</b>
+                  <p className="muted" style={{ margin: '3px 0 0', fontSize: 12, lineHeight: 1.55 }}>
+                    Mọi câu trả lời đều truy xuất đồng thời <b>Live PostgreSQL Telemetry</b>, <b>Neo4j Knowledge Graph</b> và <b>Runbook v2</b>. Không bịa số liệu, không tự gửi Telegram.
+                  </p>
+                </div>
+              </div>
               <div className="ai-starter-list">
                 {STARTER_PROMPTS.map((p) => (
-                  <button key={p} className="ai-starter-btn" onClick={() => void sendMessage(p)}>
-                    <span>{p}</span>
+                  <button key={p.text} className="ai-starter-btn" onClick={() => void sendMessage(p.text)}>
+                    <span className="ai-starter-tag">{p.tag}</span>
+                    <span>{p.text}</span>
                   </button>
                 ))}
               </div>
@@ -321,52 +476,43 @@ export function AIAssistantPanel() {
             <div key={idx} className={`ai-turn ${m.role}`}>
               <div className="ai-turn-bubble">
                 {m.role === 'user' ? (
-                  <div>{m.content}</div>
+                  <div className="ai-user-text">{m.content}</div>
                 ) : (
                   <>
-                    <div className="ai-md">{renderFormattedText(m.content)}</div>
-                    {m.meta && (
-                      <div className="ai-meta-footer">
+                    <div className="ai-assistant-top">
+                      <span className="ai-assistant-label"><Sparkles size={11} /> SCC Assistant</span>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                        {m.latencyMs != null && (
+                          <span className="muted" style={{ fontSize: 10.5 }}>{(m.latencyMs / 1000).toFixed(1)}s</span>
+                        )}
                         <button
-                          className="btn sm"
-                          onClick={() => setOpenEvidenceIdx(openEvidenceIdx === idx ? null : idx)}
+                          type="button"
+                          className="ai-icon-action"
+                          onClick={() => void copyAnswer(m.content, idx)}
+                          title="Copy answer"
                         >
-                          Evidence ({m.meta.evidence.length}) · Provenance ({m.meta.provenance.length})
-                          {openEvidenceIdx === idx ? ' ▲' : ' ▼'}
+                          {copiedIdx === idx ? <><Check size={11} /> Copied</> : <><Copy size={11} /> Copy</>}
                         </button>
-                        {m.meta.limitations.length > 0 && (
-                          <span className="muted" style={{ fontSize: 10.5 }}>
-                            {m.meta.limitations.length} note(s)
-                          </span>
-                        )}
                       </div>
-                    )}
-                    {m.meta && openEvidenceIdx === idx && (
-                      <div className="ai-evidence-list">
-                        {m.meta.evidence.map((ev, eIdx) => {
-                          const tag = sourceTag(ev)
-                          return (
-                            <div key={eIdx} className="ai-evidence-card">
-                              <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, marginBottom: 4 }}>
-                                <b style={{ fontSize: 11.5 }}>{String(ev.title ?? ev.entity_id ?? `Evidence #${eIdx + 1}`)}</b>
-                                <span className={`pill ${tag.cls}`} style={{ fontSize: 10, padding: '1px 6px' }}>{tag.label}</span>
-                              </div>
-                              <div className="muted" style={{ fontSize: 11.5, lineHeight: 1.45 }}>
-                                {String(ev.excerpt ?? JSON.stringify(ev.entity ?? ev)).slice(0, 320)}
-                              </div>
-                              <div className="muted" style={{ fontSize: 10, marginTop: 4 }}>
-                                Source: <code>{String(ev.source_uri ?? ev.source ?? ev.chunk_id ?? 'unknown')}</code>
-                              </div>
+                    </div>
+
+                    <div className="ai-markdown">
+                      <ReactMarkdown
+                        remarkPlugins={[remarkGfm]}
+                        components={{
+                          table: ({ children }) => (
+                            <div className="ai-table-wrap">
+                              <table className="ai-md-table">{children}</table>
                             </div>
-                          )
-                        })}
-                        {m.meta.limitations.length > 0 && (
-                          <div className="muted" style={{ fontSize: 10.5, paddingTop: 4 }}>
-                            Limitations: {m.meta.limitations.join(', ')}
-                          </div>
-                        )}
-                      </div>
-                    )}
+                          ),
+                          pre: ({ children }) => <pre className="ai-md-pre">{children}</pre>,
+                        }}
+                      >
+                        {m.content}
+                      </ReactMarkdown>
+                    </div>
+
+                    {m.meta && <EvidenceDrawer meta={m.meta} />}
                   </>
                 )}
               </div>
@@ -375,13 +521,14 @@ export function AIAssistantPanel() {
 
           {busy && (
             <div className="ai-turn assistant">
-              <div className="ai-turn-bubble muted" style={{ fontSize: 12 }}>
-                Retrieving Live SCC metrics, Neo4j Knowledge Graph &amp; approved runbooks…
+              <div className="ai-loading-pill">
+                <span className="ai-pulse-dot" />
+                <span>{stageLabel || 'Investigating…'}</span>
               </div>
             </div>
           )}
 
-          {error && <div className="alert-banner danger" style={{ margin: '8px 0' }}>{error}</div>}
+          {error && <div className="alert-banner danger" style={{ margin: '4px 0' }}>{error}</div>}
         </div>
 
         <form
@@ -391,16 +538,28 @@ export function AIAssistantPanel() {
             void sendMessage()
           }}
         >
-          <input
-            type="text"
+          <textarea
+            rows={1}
             value={input}
             onChange={(e) => setInput(e.target.value)}
-            placeholder="Hỏi về 503_CONGESTION, VIETTEL, sự cố đang mở, SOP…"
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.shiftKey) {
+                e.preventDefault()
+                void sendMessage()
+              }
+            }}
+            placeholder="Hỏi về 503_CONGESTION, nhà mạng, sự cố, ML shadow, chiến dịch… (Enter để gửi)"
             disabled={busy}
           />
-          <button type="submit" className="btn primary sm" disabled={busy || !input.trim()}>
-            <Send size={13} /> Send
-          </button>
+          {busy ? (
+            <button type="button" className="btn sm danger-outline" onClick={stopGeneration} title="Stop generation">
+              <Square size={12} /> Stop
+            </button>
+          ) : (
+            <button type="submit" className="btn primary sm" disabled={!input.trim()}>
+              <Send size={13} /> Send
+            </button>
+          )}
         </form>
       </aside>
     </div>
