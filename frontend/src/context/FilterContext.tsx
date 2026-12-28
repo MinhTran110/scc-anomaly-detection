@@ -33,6 +33,13 @@ const DEFAULT_PREFS: Prefs = {
   sidebarCollapsed: false,
 }
 
+export interface AiFocusContext {
+  carrier?: string
+  errorCode?: string
+  incidentId?: string
+  summary?: string
+}
+
 interface FilterContextValue {
   page: NavPage
   setPage: (p: NavPage) => void
@@ -55,6 +62,13 @@ interface FilterContextValue {
   setSelectedCarrierForDetail: (c: string | null) => void
   toast: string
   showToast: (msg: string) => void
+  aiOpen: boolean
+  setAiOpen: (v: boolean) => void
+  aiContext: AiFocusContext | null
+  setAiContext: (ctx: AiFocusContext | null) => void
+  aiPendingPrompt: string
+  clearAiPendingPrompt: () => void
+  askAI: (prompt?: string, focus?: AiFocusContext) => void
 }
 
 const FilterContext = createContext<FilterContextValue | null>(null)
@@ -82,6 +96,9 @@ export function FilterProvider({ children }: { children: React.ReactNode }) {
   const [refreshTick, setRefreshTick] = useState(0)
   const [selectedCarrierForDetail, setSelectedCarrierForDetail] = useState<string | null>(null)
   const [toast, setToast] = useState('')
+  const [aiOpen, setAiOpen] = useState(false)
+  const [aiContext, setAiContext] = useState<AiFocusContext | null>(null)
+  const [aiPendingPrompt, setAiPendingPrompt] = useState('')
   const [savedViews, setSavedViews] = useState<SavedView[]>(() => {
     try {
       const raw = localStorage.getItem(STORAGE_VIEWS)
@@ -193,6 +210,14 @@ export function FilterProvider({ children }: { children: React.ReactNode }) {
     setPage('carriers')
   }, [])
 
+  const clearAiPendingPrompt = useCallback(() => setAiPendingPrompt(''), [])
+
+  const askAI = useCallback((prompt?: string, focus?: AiFocusContext) => {
+    if (focus) setAiContext(focus)
+    if (prompt) setAiPendingPrompt(prompt)
+    setAiOpen(true)
+  }, [])
+
   return (
     <FilterContext.Provider
       value={{
@@ -217,6 +242,13 @@ export function FilterProvider({ children }: { children: React.ReactNode }) {
         setSelectedCarrierForDetail,
         toast,
         showToast,
+        aiOpen,
+        setAiOpen,
+        aiContext,
+        setAiContext,
+        aiPendingPrompt,
+        clearAiPendingPrompt,
+        askAI,
       }}
     >
       {children}

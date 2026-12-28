@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { CheckCircle2 } from 'lucide-react'
 import { apiFetch } from './api'
+import { AIAssistantPanel } from './components/AIAssistantPanel'
 import { GlobalFilterBar } from './components/GlobalFilterBar'
 import { Sidebar } from './components/Sidebar'
 import { TopHeader } from './components/TopHeader'
@@ -83,6 +84,7 @@ function Shell() {
           {page === 'settings' && <SettingsPage />}
         </div>
       </div>
+      <AIAssistantPanel />
     </div>
   )
 }

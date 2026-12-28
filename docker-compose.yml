@@ -157,7 +157,7 @@ services:
         condition: service_healthy
     restart: unless-stopped
 
-  # 7. Enterprise Observability React SPA (Nginx + /api reverse proxy)
+  # 7. Enterprise Observability React SPA (Nginx + /api + /api/chatbot reverse proxy)
   frontend:
     build:
       context: ./frontend
@@ -169,6 +169,90 @@ services:
     depends_on:
       fastapi_v2:
         condition: service_healthy
+    restart: unless-stopped
+
+  # 8. Local Neo4j 5 Community Knowledge Graph (Zero Proxy / Firewall Issues)
+  neo4j:
+    image: neo4j:5.26-community
+    container_name: scc_neo4j
+    ports:
+      - "7474:7474"
+      - "7687:7687"
+    environment:
+      NEO4J_AUTH: "${NEO4J_USERNAME:-neo4j}/${NEO4J_PASSWORD:-scc_neo4j_pass}"
+      NEO4J_server_memory_heap_initial__size: "256m"
+      NEO4J_server_memory_heap_max__size: "512m"
+      NEO4J_server_memory_pagecache_size: "128m"
+    volumes:
+      - neo4j_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://localhost:7474 || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+      start_period: 20s
+    restart: unless-stopped
+
+  # 9. SCC GraphRAG AI Assistant Backend (Read-Only, Retrieval-First + Live SCC Metrics)
+  chatbot_backend:
+    build:
+      context: ${SCC_CHATBOT_DIR:-../../scc-chatbot}
+      dockerfile: backend/Dockerfile
+    image: scc_chatbot_backend:v2
+    container_name: scc_chatbot_backend
+    ports:
+      - "8010:8010"
+    environment:
+      NODE_ENV: production
+      BACKEND_PORT: "8010"
+      SCC_API_BASE_URL: "http://fastapi_v2:8001"
+      KNOWLEDGE_NEO4J_TRANSPORT: "${KNOWLEDGE_NEO4J_TRANSPORT:-auto}"
+      KNOWLEDGE_NEO4J_URI: "${KNOWLEDGE_NEO4J_URI:-bolt://neo4j:7687}"
+      KNOWLEDGE_NEO4J_USERNAME: "${NEO4J_USERNAME:-neo4j}"
+      KNOWLEDGE_NEO4J_PASSWORD: "${NEO4J_PASSWORD:-scc_neo4j_pass}"
+      KNOWLEDGE_NEO4J_DATABASE: "${NEO4J_DATABASE:-neo4j}"
+      KNOWLEDGE_INGEST_DIRS: "/workspace/docs,/workspace/scc-docs"
+      LITELLM_BASE_URL: "${LITELLM_BASE_URL:-http://host.docker.internal:4000/v1}"
+      LITELLM_API_KEY: "${LITELLM_API_KEY:-}"
+      LITELLM_MODEL: "${LITELLM_MODEL:-scc-assistant}"
+      LLM_FALLBACK_RETRIEVAL_ONLY: "${LLM_FALLBACK_RETRIEVAL_ONLY:-true}"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ./README.md:/workspace/scc-docs/README.md:ro
+      - ./docs:/workspace/scc-docs/docs:ro
+      - chatbot_knowledge_data:/workspace/.data
+    depends_on:
+      fastapi_v2:
+        condition: service_healthy
+      neo4j:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8010/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 25s
+    restart: unless-stopped
+
+  # 10. Optional LiteLLM Multi-Model Gateway (enable with: docker compose --profile litellm up -d litellm)
+  litellm:
+    image: ghcr.io/berriai/litellm:main-stable
+    container_name: scc_litellm
+    command: ["--config", "/app/config.yaml", "--port", "4000", "--host", "0.0.0.0"]
+    ports:
+      - "4000:4000"
+    environment:
+      LITELLM_MASTER_KEY: "${LITELLM_MASTER_KEY:-sk-scc-local-dev}"
+      GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
+      OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
+      OLLAMA_API_BASE: "${OLLAMA_API_BASE:-http://host.docker.internal:11434}"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ${SCC_CHATBOT_DIR:-../../scc-chatbot}/litellm/config.yaml:/app/config.yaml:ro
+    profiles:
+      - litellm
     restart: unless-stopped
 
   # --- Opt-in Legacy & Experimental Profiles (not started by default) ---
@@ -265,6 +349,8 @@ services:
 volumes:
   redis_data:
   postgres_data:
+  neo4j_data:
+  chatbot_knowledge_data:
   grafana_data:
   bytewax_shadow_output:
   bytewax_checkpoint:

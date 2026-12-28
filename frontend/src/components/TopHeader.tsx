@@ -1,5 +1,5 @@
 import React from 'react'
-import { Globe, Lock, Moon, Play, Sun } from 'lucide-react'
+import { Globe, Lock, Moon, Play, Sparkles, Sun } from 'lucide-react'
 import { useFilters } from '../context/FilterContext'
 import type { HealthData, NavPage } from '../types'
 
@@ -26,7 +26,7 @@ export function TopHeader({
   onSimulate: (scenario: string) => void
   simBusy: boolean
 }) {
-  const { page, prefs, updatePrefs } = useFilters()
+  const { page, prefs, updatePrefs, askAI } = useFilters()
   const meta = PAGE_TITLES[page]
 
   return (
@@ -74,6 +74,13 @@ export function TopHeader({
             <Play size={12} /> Ingest Test Batch
           </button>
         )}
+        <button
+          className="btn sm primary"
+          onClick={() => askAI()}
+          title="Open SCC GraphRAG AI Assistant Side Panel (Read-Only)"
+        >
+          <Sparkles size={13} /> Ask AI
+        </button>
         <button
           className="btn sm"
           onClick={() => updatePrefs({ theme: prefs.theme === 'dark' ? 'light' : 'dark' })}

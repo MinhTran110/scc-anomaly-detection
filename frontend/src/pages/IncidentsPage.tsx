@@ -1,12 +1,12 @@
 import React, { useEffect, useMemo, useState } from 'react'
-import { Check, CheckCircle2, FileSearch, RotateCcw, ShieldAlert, XCircle } from 'lucide-react'
+import { Check, CheckCircle2, FileSearch, RotateCcw, ShieldAlert, Sparkles, XCircle } from 'lucide-react'
 import { apiFetch, formatShortTime, formatTimestamp } from '../api'
 import { DetailDrawer } from '../components/DetailDrawer'
 import { useFilters } from '../context/FilterContext'
 import type { AnomalyRow, IncidentDetailData } from '../types'
 
 export function IncidentsPage() {
-  const { appliedFilters, refreshTick, triggerRefresh, drillToLogs, prefs, showToast } = useFilters()
+  const { appliedFilters, refreshTick, triggerRefresh, drillToLogs, prefs, showToast, askAI } = useFilters()
   const [incidents, setIncidents] = useState<AnomalyRow[]>([])
   const [severityFilter, setSeverityFilter] = useState('All')
   const [lifecycleFilter, setLifecycleFilter] = useState('All')
@@ -243,6 +243,26 @@ export function IncidentsPage() {
                   <RotateCcw size={13} /> Reopen Case
                 </button>
               )}
+              <button
+                className="btn sm primary"
+                onClick={() => {
+                  const target = detail
+                  const carrier = target.entity_type === 'CARRIER' ? target.entity_id : undefined
+                  const errCode = target.error_code ?? undefined
+                  setSelectedId(null)
+                  askAI(
+                    `Điều tra Incident #${target.incident_id} (${target.severity}, ${target.entity_id}${errCode ? `, mã lỗi ${errCode}` : ''}) và đề xuất SOP xử lý từ Neo4j Knowledge Graph`,
+                    {
+                      incidentId: String(target.incident_id),
+                      carrier,
+                      errorCode: errCode,
+                      summary: `Incident #${target.incident_id} (${target.severity} · ${target.entity_id})`,
+                    }
+                  )
+                }}
+              >
+                <Sparkles size={13} /> Investigate with AI
+              </button>
               <button
                 className="btn sm"
                 onClick={() => {
