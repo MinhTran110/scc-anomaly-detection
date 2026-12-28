@@ -1665,9 +1665,29 @@ class PostgresRuntimeAdapter:
                     (limit_buckets,),
                 )
                 ts_rows = cur.fetchall()
+                cur.execute(
+                    """
+                    SELECT
+                        date_trunc('hour', start_time)
+                          + floor(extract(minute FROM start_time) / 15.0) * interval '15 minutes' AS bucket_time,
+                        carrier,
+                        COUNT(*) AS calls_total,
+                        COUNT(*) FILTER (
+                            WHERE result_code IN (
+                                '503_CONGESTION','500_SERVER_ERROR','504_GATEWAY_TIMEOUT',
+                                '429_TOO_MANY_REQUESTS','408_REQUEST_TIMEOUT'
+                            )
+                        ) AS calls_failed
+                    FROM public.calls_stream
+                    WHERE start_time IS NOT NULL AND carrier IS NOT NULL
+                    GROUP BY 1, 2
+                    ORDER BY 1 ASC, 2 ASC
+                    """,
+                )
+                carrier_ts_rows = cur.fetchall()
 
             early_res = evaluate_early_windows(raw_cdrs)
-            shadow_ml_res = evaluate_live_ad2_and_hst(ts_rows)
+            shadow_ml_res = evaluate_live_ad2_and_hst(ts_rows, carrier_bucket_rows=carrier_ts_rows)
             latest_evt = raw_cdrs[-1]["start_time"] if raw_cdrs else None
             persisted = persist_shadow_observations_pg(
                 conn,

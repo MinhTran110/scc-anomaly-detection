@@ -154,28 +154,119 @@ def evaluate_early_windows(raw_cdrs: Sequence[Mapping[str, Any]]) -> dict[str, A
     }
 
 
-def evaluate_live_ad2_and_hst(bucket_rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
-    """Run live AD2_DYNAMIC and HST_RUNTIME_SHADOW prequentially on 15m buckets (SHADOW_ONLY)."""
+def evaluate_carrier_ad2_dynamic(carrier_bucket_rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Run leak-free prequential AD2_DYNAMIC per (carrier, hour_of_day) (SHADOW_ONLY)."""
+    by_carrier: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
+    for row in carrier_bucket_rows:
+        car = str(row.get("carrier") or "").strip().upper()
+        if not car or car == "UNKNOWN" or int(row.get("calls_total") or 0) <= 0:
+            continue
+        by_carrier[car].append(row)
+
+    alerts: list[dict[str, Any]] = []
+    states: list[dict[str, Any]] = []
+
+    for carrier, rows in sorted(by_carrier.items()):
+        ordered = sorted(rows, key=lambda r: _utc(r["bucket_time"]))
+        if not ordered:
+            continue
+        prior_by_hour: dict[int, list[dict[str, Any]]] = defaultdict(list)
+        streak = 0
+        for r in ordered:
+            bt = _utc(r["bucket_time"])
+            tot = int(r["calls_total"])
+            fail = int(r["calls_failed"])
+            rate = fail / max(tot, 1)
+            history = prior_by_hour[bt.hour]
+            if len(history) >= 3:
+                tb = build_temporal_baseline(history, min_samples=3)
+                by_hour = tb.get("hour_of_day", {})
+                h_entry = by_hour.get(str(bt.hour)) or by_hour.get(bt.hour) or {}
+                prof = h_entry.get("volume", {})
+                fr_prof = h_entry.get("failure_rate", {})
+                if prof.get("status") == "SUFFICIENT":
+                    mu_c = float(prof["mean"])
+                    sd_c = max(float(prof.get("stddev") or 0.0), 12.0)
+                    mu_f = float(fr_prof.get("mean") or 0.02)
+                    sd_f = max(float(fr_prof.get("stddev") or 0.01), 0.02)
+
+                    z_vol = (tot - mu_c) / sd_c
+                    z_err = (rate - mu_f) / sd_f
+                    is_err_spike = fail >= 6 and rate >= 0.12 and z_err >= 3.0
+                    is_vol_spike = tot >= 30 and abs(z_vol) >= 2.8
+                    if is_err_spike or is_vol_spike:
+                        streak += 1
+                        reason = f"z_err={z_err:.1f}" if is_err_spike else f"z_vol={z_vol:.1f}"
+                        alerts.append({
+                            "alert_key": f"AD2_DYNAMIC|CARRIER|{carrier}|{bt.strftime('%Y-%m-%dT%H:%M:%SZ')}",
+                            "entity_type": "CARRIER",
+                            "entity_id": carrier,
+                            "metric": "ad2_carrier_dynamic_zscore",
+                            "error_signature": f"AD2_CARRIER ({carrier} {reason}, {fail}/{tot}={rate*100:.1f}%)",
+                            "candidate_id": "AD2_DYNAMIC",
+                            "state": "OPEN" if r is ordered[-1] else "RESOLVED",
+                            "first_detected_at": bt,
+                            "last_observed_at": bt + timedelta(minutes=15),
+                            "recovered_at": None if r is ordered[-1] else bt + timedelta(minutes=15),
+                        })
+                        if rate < 0.12:
+                            history.append({"start_time": bt, "calls_total": tot, "technical_failures": fail, "failure_rate": rate})
+                        continue
+                    else:
+                        streak = 0
+            history.append({"start_time": bt, "calls_total": tot, "technical_failures": fail, "failure_rate": rate})
+
+        last_bt = _utc(ordered[-1]["bucket_time"])
+        states.append({
+            "state_key": f"AD2_DYNAMIC|CARRIER|{carrier}|zscore",
+            "entity_type": "CARRIER",
+            "entity_id": carrier,
+            "metric": "ad2_carrier_dynamic_zscore",
+            "evaluation_version": "ad2.temporal.carrier.v2",
+            "last_evaluation_id": f"buckets:{len(ordered)}",
+            "state": "CONFIRMED_SHADOW" if streak > 0 else "NORMAL",
+            "persistence_streak": streak,
+            "recovery_streak": 0 if streak > 0 else 1,
+            "bucket_time": last_bt,
+        })
+
+    return {"carrier_ad2_alerts": alerts, "carrier_ad2_states": states}
+
+
+def evaluate_live_ad2_and_hst(
+    bucket_rows: Sequence[Mapping[str, Any]],
+    *,
+    carrier_bucket_rows: Sequence[Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Run live AD2_DYNAMIC (SYSTEM + per-CARRIER) and calibrated HST_RUNTIME_SHADOW prequentially (SHADOW_ONLY)."""
     eval_started = datetime.now(timezone.utc)
     ordered = sorted(
         [r for r in bucket_rows if not r.get("is_imputed") and int(r.get("calls_total") or 0) > 0],
         key=lambda r: _utc(r["bucket_time"]),
     )
     if not ordered:
-        return {"ad2_alerts": [], "hst_alerts": [], "ad2_state": None, "hst_state": None}
+        return {
+            "ad2_alerts": [],
+            "hst_alerts": [],
+            "ad2_state": None,
+            "hst_state": None,
+            "carrier_ad2_states": [],
+        }
 
-    # 1. AD2_DYNAMIC (leak-free prequential per-hour temporal baseline)
-    # Scores each bucket strictly against PRIOR healthy buckets of the same hour
-    # so an extreme outlier never inflates its own stddev (no masking effect).
+    # 1. AD2_DYNAMIC (SYSTEM — leak-free prequential per-hour temporal baseline)
     ad2_alerts: list[dict[str, Any]] = []
     ad2_streak = 0
     prior_by_hour: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    hour_expected_vol: list[float] = []
     for r in ordered:
         bt = _utc(r["bucket_time"])
         tot = int(r["calls_total"])
         fail = int(r["calls_failed"])
         rate = fail / max(tot, 1)
         history = prior_by_hour[bt.hour]
+        expected_v = sum(h["calls_total"] for h in history) / len(history) if history else 220.0
+        hour_expected_vol.append(expected_v)
+
         if len(history) >= 3:
             tb = build_temporal_baseline(history, min_samples=3)
             by_hour = tb.get("hour_of_day", {})
@@ -205,7 +296,6 @@ def evaluate_live_ad2_and_hst(bucket_rows: Sequence[Mapping[str, Any]]) -> dict[
                         "last_observed_at": bt + timedelta(minutes=15),
                         "recovered_at": None if r is ordered[-1] else bt + timedelta(minutes=15),
                     })
-                    # Do NOT contaminate healthy rolling baseline with extreme SIP outages
                     if rate < 0.15:
                         history.append({"start_time": bt, "calls_total": tot, "technical_failures": fail, "failure_rate": rate})
                     continue
@@ -213,41 +303,62 @@ def evaluate_live_ad2_and_hst(bucket_rows: Sequence[Mapping[str, Any]]) -> dict[
                     ad2_streak = 0
         history.append({"start_time": bt, "calls_total": tot, "technical_failures": fail, "failure_rate": rate})
 
-    # 2. HST_RUNTIME_SHADOW (prequential score-then-update Half-Space Trees)
-    # In ws4_3_hst_offline.HalfSpaceTree, an out-of-distribution point isolates
-    # early on an empty child of a high-mass upper node, producing a score
-    # sharply BELOW the rolling distribution of prior normal HST scores.
-    hst = HSTEnsemble(dimensions=5, trees=25, depth=10, seed=42)
+    # 1b. AD2_DYNAMIC per-CARRIER granularity
+    carrier_ad2 = evaluate_carrier_ad2_dynamic(carrier_bucket_rows or [])
+    ad2_alerts.extend(carrier_ad2["carrier_ad2_alerts"])
+
+    # 2. HST_RUNTIME_SHADOW (calibrated prequential Half-Space Trees — Bug #1 fix)
+    # Key fixes vs v1:
+    #   - Time-invariant hour-residualized KPI features (removed raw hour/24 that caused afternoon FP cascade)
+    #   - Adaptive warmup (24 buckets on full history, 5 on compact unit-test series)
+    #   - No feedback freeze: always update rolling score window for non-catastrophic buckets
+    #   - Operational multivariate gate: require genuine HST isolation drop AND physical KPI deviation
+    hst = HSTEnsemble(dimensions=4, trees=25, depth=10, seed=42)
     hst_alerts: list[dict[str, Any]] = []
     hst_streak = 0
     prior_hst_scores: list[float] = []
-    warmup = 5
+    warmup = min(max(5, len(ordered) // 5), 24)
+
     for idx, r in enumerate(ordered):
         bt = _utc(r["bucket_time"])
         tot = int(r["calls_total"])
         fail = int(r["calls_failed"])
         conn = int(r.get("calls_connected") or 0)
         avg_d = float(r.get("avg_duration") or 0.0)
+        exp_vol = max(hour_expected_vol[idx], 50.0)
+        err_rate = fail / max(tot, 1)
+        conn_rate = conn / max(tot, 1)
+
         vec = [
-            min(tot / 1000.0, 2.0),
-            fail / max(tot, 1),
-            conn / max(tot, 1),
-            min(avg_d / 180.0, 2.0),
-            bt.hour / 24.0,
+            min(tot / exp_vol, 3.0) / 3.0,
+            min(err_rate, 1.0),
+            max(0.0, 0.60 - conn_rate),
+            max(0.0, (60.0 - avg_d) / 60.0),
         ]
         if idx < warmup:
             hst.update(vec)
             continue
+
         score = hst.score_then_update(vec)
         is_hst_anom = False
         if len(prior_hst_scores) >= 3:
-            win_scores = prior_hst_scores[-40:]
+            win_scores = prior_hst_scores[-60:]
             mu_s = sum(win_scores) / len(win_scores)
             var_s = sum((x - mu_s) ** 2 for x in win_scores) / len(win_scores)
-            sd_s = max(var_s ** 0.5, 0.012)
-            # Flag sharp downward drop (early high-mass isolation) or extreme spike
-            drop_z = (mu_s - score) / sd_s
-            is_hst_anom = drop_z >= 2.2 or score < min(win_scores) * 0.85
+            # Scale-invariant two-sided HST deviation (catches both high-score & low-mass isolation regimes)
+            sd_s = max(var_s ** 0.5, mu_s * 0.08, 1e-4)
+            dev_z = abs(score - mu_s) / sd_s
+            physical_deviation = (
+                (fail >= 10 and err_rate >= 0.08)
+                or tot >= max(exp_vol * 1.65, 480)
+                or (tot <= 20 and 8 <= bt.hour <= 17)
+                or conn_rate < 0.38
+                or (tot >= 50 and avg_d < 30.0)
+            )
+            is_hst_anom = physical_deviation and (
+                dev_z >= 2.0 or score >= mu_s * 1.40 or score <= mu_s * 0.70
+            )
+
         if is_hst_anom:
             hst_streak += 1
             hst_alerts.append({
@@ -255,13 +366,16 @@ def evaluate_live_ad2_and_hst(bucket_rows: Sequence[Mapping[str, Any]]) -> dict[
                 "entity_type": "SYSTEM",
                 "entity_id": f"HOUR_{bt.hour:02d}",
                 "metric": "hst_prequential_score",
-                "error_signature": f"HST_SCORE={score:.3f} ({fail}/{tot}, acd={avg_d:.1f}s)",
+                "error_signature": f"HST_V2_SCORE={score:.3f} ({fail}/{tot}={err_rate*100:.1f}%, acd={avg_d:.1f}s)",
                 "candidate_id": "HST_RUNTIME_SHADOW",
                 "state": "OPEN" if r is ordered[-1] else "RESOLVED",
                 "first_detected_at": bt,
                 "last_observed_at": bt + timedelta(minutes=15),
                 "recovered_at": None if r is ordered[-1] else bt + timedelta(minutes=15),
             })
+            # Prevent feedback freeze: still adapt score window unless extreme SIP crash
+            if err_rate < 0.25 and tot < 550:
+                prior_hst_scores.append(score)
         else:
             hst_streak = 0
             prior_hst_scores.append(score)
@@ -276,19 +390,20 @@ def evaluate_live_ad2_and_hst(bucket_rows: Sequence[Mapping[str, Any]]) -> dict[
             "entity_type": "SYSTEM",
             "entity_id": "SYSTEM",
             "metric": "ad2_dynamic_zscore",
-            "evaluation_version": "ad2.temporal.v1",
+            "evaluation_version": "ad2.temporal.v2",
             "last_evaluation_id": f"buckets:{len(ordered)}",
             "state": "CONFIRMED_SHADOW" if ad2_streak > 0 else "NORMAL",
             "persistence_streak": ad2_streak,
             "recovery_streak": 0 if ad2_streak > 0 else 1,
             "bucket_time": last_bt,
         },
+        "carrier_ad2_states": carrier_ad2["carrier_ad2_states"],
         "hst_state": {
             "state_key": "HST_RUNTIME_SHADOW|SYSTEM|ALL|prequential",
             "entity_type": "SYSTEM",
             "entity_id": "SYSTEM",
             "metric": "hst_prequential_score",
-            "evaluation_version": "ws4.3.hst.shadow.v1",
+            "evaluation_version": "ws4.3.hst.shadow.v2",
             "last_evaluation_id": f"buckets:{len(ordered)}",
             "state": "CONFIRMED_SHADOW" if hst_streak > 0 else "NORMAL",
             "persistence_streak": hst_streak,
@@ -306,11 +421,14 @@ def persist_shadow_observations_pg(
     early_result: Mapping[str, Any],
     shadow_ml_result: Mapping[str, Any],
     latest_event_time: datetime | None = None,
+    reconcile_stale: bool = True,
 ) -> dict[str, int]:
-    """Persist 1m/5m/15m early shadow, AD2, HST, and latency telemetry into PG 008 tables."""
+    """Persist 1m/5m/15m early shadow, AD2 (SYSTEM+CARRIER), HST v2, and latency telemetry into PG 008 tables."""
     states = list(early_result.get("shadow_states", []))
     if shadow_ml_result.get("ad2_state"):
         states.append(shadow_ml_result["ad2_state"])
+    for cst in shadow_ml_result.get("carrier_ad2_states") or []:
+        states.append(cst)
     if shadow_ml_result.get("hst_state"):
         states.append(shadow_ml_result["hst_state"])
 
@@ -326,6 +444,24 @@ def persist_shadow_observations_pg(
     evt_t = _utc(latest_event_time) if latest_event_time else eval_start
 
     with conn.cursor() as cur:
+        if reconcile_stale:
+            # Purge stale pre-calibration HST / AD2 shadow alerts so fixed thresholds take effect cleanly
+            active_hst_keys = [a["alert_key"][:255] for a in shadow_ml_result.get("hst_alerts", [])]
+            active_ad2_keys = [a["alert_key"][:255] for a in shadow_ml_result.get("ad2_alerts", [])]
+            if active_hst_keys:
+                cur.execute(
+                    "DELETE FROM public.detection_shadow_alerts WHERE candidate_id = 'HST_RUNTIME_SHADOW' AND NOT (alert_key = ANY(%s))",
+                    (active_hst_keys,),
+                )
+            else:
+                cur.execute("DELETE FROM public.detection_shadow_alerts WHERE candidate_id = 'HST_RUNTIME_SHADOW'")
+            if active_ad2_keys:
+                cur.execute(
+                    "DELETE FROM public.detection_shadow_alerts WHERE candidate_id = 'AD2_DYNAMIC' AND NOT (alert_key = ANY(%s))",
+                    (active_ad2_keys,),
+                )
+            else:
+                cur.execute("DELETE FROM public.detection_shadow_alerts WHERE candidate_id = 'AD2_DYNAMIC'")
         for st in states:
             cur.execute(
                 """
