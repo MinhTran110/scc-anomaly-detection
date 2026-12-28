@@ -59,16 +59,51 @@ def apply_base_schema() -> None:
     with psycopg2.connect(**db_args()) as conn:
         with conn.cursor() as cur:
             cur.execute(part1)
-            # Ensure staging/diversity campaigns (id 2, 3) exist for FK compatibility
-            # with MOCK_CDR_PROFILE=diverse_irregular without modifying timeseries.sql.
+            # Ensure distinct campaign managers exist for multi-campaign operational demos
+            cur.execute(
+                """
+                INSERT INTO public.employees (employee_id, employee_code, full_name, email, phone, position, status, hire_date)
+                OVERRIDING SYSTEM VALUE
+                VALUES
+                    (7, 'MGR002', 'Trần Thị Minh Anh', 'minhanh.tran@scc.vn', '0901000007', 'Manager', 'active', DATE '2025-03-15'),
+                    (8, 'MGR003', 'Lê Hoàng Nam', 'nam.le@scc.vn', '0901000008', 'Manager', 'active', DATE '2025-06-01')
+                ON CONFLICT (employee_id) DO NOTHING
+                """
+            )
+            cur.execute(
+                "SELECT setval(pg_get_serial_sequence('public.employees', 'employee_id'), COALESCE((SELECT MAX(employee_id) FROM public.employees), 1), true)"
+            )
+            # Ensure all 3 canonical campaigns have descriptive Vietnamese names & distinct managers
+            cur.execute(
+                """
+                UPDATE public.campaigns
+                SET campaign_name = 'Chiến dịch Chăm sóc Khách hàng Q4',
+                    description = 'Quay số tự động chăm sóc định kỳ và khảo sát hài lòng khách hàng hiện hữu'
+                WHERE campaign_id = 1 AND campaign_name = 'Chiến dịch Outbound Mặc định Q4'
+                """
+            )
             cur.execute(
                 """
                 INSERT INTO public.campaigns (campaign_id, campaign_name, description, start_date, status, manager_id, created_by)
                 OVERRIDING SYSTEM VALUE
                 VALUES
-                    (2, 'Outbound Retention Wave B', 'Staging campaign for diverse_irregular CDR profile', CURRENT_DATE, 'running', 1, 1),
-                    (3, 'Outbound Priority Callback C', 'Staging campaign for peak-slot burst profile', CURRENT_DATE, 'running', 1, 1)
+                    (2, 'Chiến dịch Gia hạn & Giữ chân Khách hàng VIP', 'Liên hệ gia hạn gói dịch vụ và ưu đãi giữ chân nhóm khách hàng trọng điểm', CURRENT_DATE, 'running', 7, 7),
+                    (3, 'Chiến dịch Gọi lại Ưu tiên Khách hàng Tiềm năng', 'Gọi lại xử lý yêu cầu tư vấn nóng và chuyển đổi khách hàng ưu tiên theo khung giờ vàng', CURRENT_DATE, 'running', 8, 8)
                 ON CONFLICT (campaign_id) DO NOTHING
+                """
+            )
+            cur.execute(
+                """
+                INSERT INTO public.campaign_targets (campaign_id, customer_id, status)
+                SELECT 2, customer_id, 'queued' FROM public.customers WHERE customer_id BETWEEN 1 AND 150
+                ON CONFLICT (campaign_id, customer_id) DO NOTHING
+                """
+            )
+            cur.execute(
+                """
+                INSERT INTO public.campaign_targets (campaign_id, customer_id, status)
+                SELECT 3, customer_id, 'queued' FROM public.customers WHERE customer_id BETWEEN 81 AND 200
+                ON CONFLICT (campaign_id, customer_id) DO NOTHING
                 """
             )
             cur.execute(

@@ -402,7 +402,7 @@ export function CampaignsPage() {
           {detailTab === 'overview' && (
             <div className="grid-12">
               <div className="span-7">
-                <h3>15m Campaign Time-Series (public.call_timeseries_campaign)</h3>
+                <h3>15m Campaign Performance Trend</h3>
                 {detail.timeseries.length === 0 ? (
                   <p className="muted">No aggregated buckets yet for this campaign. Once calls arrive for Campaign #{detail.campaign.campaign_id}, 15-minute buckets appear automatically.</p>
                 ) : (
@@ -410,7 +410,7 @@ export function CampaignsPage() {
                 )}
               </div>
               <div className="span-5">
-                <h3>Call Dispositions (calls_stream × call_results)</h3>
+                <h3>Call Dispositions</h3>
                 <div className="table-wrap" style={{ maxHeight: 270, overflowY: 'auto' }}>
                   <table className="dense-table">
                     <thead>
@@ -451,7 +451,7 @@ export function CampaignsPage() {
             <div className="grid-12">
               <div className="span-8">
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8, gap: 8, flexWrap: 'wrap' }}>
-                  <h3 style={{ margin: 0 }}>Assigned Customers (campaign_targets × customers × calls)</h3>
+                  <h3 style={{ margin: 0 }}>Assigned Target Customers</h3>
                   <button
                     className="btn sm"
                     disabled={busy}
