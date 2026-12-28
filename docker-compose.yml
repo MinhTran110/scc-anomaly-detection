@@ -70,6 +70,12 @@ services:
     ports:
       - "8001:8001"
     environment:
+      SCC_ENV: "${SCC_ENV:-staging}"
+      SCC_AUTH_REQUIRED: "${SCC_AUTH_REQUIRED:-false}"
+      SCC_API_KEY_ADMIN: "${SCC_API_KEY_ADMIN:-}"
+      SCC_API_KEY_NOC: "${SCC_API_KEY_NOC:-}"
+      SCC_API_KEY_CAMPAIGN: "${SCC_API_KEY_CAMPAIGN:-}"
+      SCC_API_KEY_ML_ADMIN: "${SCC_API_KEY_ML_ADMIN:-}"
       SCC_STORAGE_BACKEND: postgres
       DB1_HOST: db
       DB1_PORT: "5432"
@@ -139,6 +145,7 @@ services:
       REDIS_PORT: "6379"
       REDIS_STREAM_NAME: scc_call_stream
       REDIS_STREAM_MAXLEN: "100000"
+      PRODUCER_MODE: "${PRODUCER_MODE:-redis_only}"
       MOCK_CDR_PROFILE: diverse_irregular
       ALLOW_RUNTIME_SCHEMA_INIT: "false"
       TELEGRAM_BOT_TOKEN: ""

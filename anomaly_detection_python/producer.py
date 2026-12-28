@@ -140,11 +140,14 @@ def run_continuous_producer(bucket_delay_seconds: float = 3.5):
     profile = os.getenv("MOCK_CDR_PROFILE", "legacy_compatible")
     if profile not in profile_names():
         raise ValueError(f"Unknown MOCK_CDR_PROFILE={profile}; choose from {profile_names()}")
+    producer_mode = os.getenv("PRODUCER_MODE", "dual_legacy").strip().lower()
+    if producer_mode not in {"redis_only", "dual_legacy"}:
+        raise ValueError(f"Unknown PRODUCER_MODE={producer_mode}; choose from ('redis_only', 'dual_legacy')")
     print("=" * 80)
     print("🚀 SCC OUTBOUND: PRODUCER CHUỖI THỜI GIAN ĐA NGÀY LIÊN TỤC KHỞI ĐỘNG")
     print(f"⏱ Tốc độ: 1 khung 15 phút / ~{bucket_delay_seconds}s (38 khung: 08:00 -> 17:30)")
     print(f"📁 Tệp buffer: {STREAM_FILE}")
-    print(f"🎲 Mock profile: {profile} | deterministic seed: {seed}")
+    print(f"🎲 Mock profile: {profile} | deterministic seed: {seed} | mode: {producer_mode}")
     print("🌊 Chế độ ghi buffer: Đều đặn 1 - 2 cuộc gọi / lần cập nhật")
     print("=" * 80)
 
@@ -320,13 +323,18 @@ def run_continuous_producer(bucket_delay_seconds: float = 3.5):
                     for rec in chunk:
                         if not stream_engine.publish_call(rec):
                             raise RuntimeError(f"Redis publish failed for call_id={rec.get('call_id')}")
-                    # Ghi nhận trực tiếp vào bảng calls_stream và calls trong PostgreSQL
-                    saved = db_writer.save_calls_batch(chunk)
-                    if saved != len(chunk):
-                        raise RuntimeError(
-                            f"PostgreSQL persistence incomplete: saved={saved}, expected={len(chunk)}"
-                        )
-                    today_record_count += saved
+                    if producer_mode == "redis_only":
+                        # Decoupled production path: scc_worker is the sole
+                        # canonical PostgreSQL writer & 15m aggregator.
+                        today_record_count += len(chunk)
+                    else:
+                        # Legacy dual-write path for standalone producer runs
+                        saved = db_writer.save_calls_batch(chunk)
+                        if saved != len(chunk):
+                            raise RuntimeError(
+                                f"PostgreSQL persistence incomplete: saved={saved}, expected={len(chunk)}"
+                            )
+                        today_record_count += saved
                     time.sleep(sub_delay)
             else:
                 time.sleep(bucket_delay_seconds)
@@ -366,8 +374,10 @@ def run_continuous_producer(bucket_delay_seconds: float = 3.5):
                 index=False,
             )
 
-            # Recalculate only the bucket just written; never rescan history.
-            db_writer.sync_timeseries_aggregation([b_start.to_pydatetime()])
+            # Recalculate only the bucket just written in dual_legacy mode;
+            # in redis_only mode, scc_worker owns aggregate_rebuild_queue.
+            if producer_mode != "redis_only":
+                db_writer.sync_timeseries_aggregation([b_start.to_pydatetime()])
 
             # Keep only the small statistic needed by the alert message before
             # releasing the full bucket CDR list below.

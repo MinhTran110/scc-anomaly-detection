@@ -15,10 +15,11 @@ import os
 from datetime import datetime, timezone
 from typing import Literal
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
+from api.auth_guard import get_scc_env, is_auth_required, is_simulation_enabled, require_role
 from anomaly_detection_python.pipeline_runtime import PipelineRuntime
 try:
     from anomaly_detection_python.db_writer import _load_env_file
@@ -154,7 +155,11 @@ RangeParam = Literal["15m", "1h", "6h", "24h", "7d", "30d", "all"]
 
 @app.get("/api/v1/health")
 def health():
-    return envelope(get_runtime().health(), source="runtime_health")
+    data = dict(get_runtime().health())
+    data["env"] = get_scc_env()
+    data["simulation_enabled"] = is_simulation_enabled()
+    data["auth_required"] = is_auth_required()
+    return envelope(data, source="runtime_health")
 
 
 @app.get("/api/v1/operations/summary")
@@ -278,7 +283,10 @@ def list_campaigns(status: str | None = Query(default=None)):
 
 
 @app.post("/api/v1/campaigns")
-def create_campaign(body: CampaignCreateRequest):
+def create_campaign(
+    body: CampaignCreateRequest,
+    _auth=Depends(require_role("CAMPAIGN_MANAGER")),
+):
     try:
         created = get_runtime().create_campaign(
             campaign_name=body.campaign_name,
@@ -295,7 +303,11 @@ def create_campaign(body: CampaignCreateRequest):
 
 
 @app.patch("/api/v1/campaigns/{campaign_id}")
-def update_campaign(campaign_id: int, body: CampaignUpdateRequest):
+def update_campaign(
+    campaign_id: int,
+    body: CampaignUpdateRequest,
+    _auth=Depends(require_role("CAMPAIGN_MANAGER")),
+):
     try:
         updated = get_runtime().update_campaign(
             campaign_id,
@@ -322,7 +334,11 @@ def get_campaign_detail(campaign_id: int):
 
 
 @app.post("/api/v1/campaigns/{campaign_id}/targets")
-def assign_campaign_targets(campaign_id: int, body: CampaignTargetsAssignRequest):
+def assign_campaign_targets(
+    campaign_id: int,
+    body: CampaignTargetsAssignRequest,
+    _auth=Depends(require_role("CAMPAIGN_MANAGER")),
+):
     try:
         return envelope(
             get_runtime().upsert_campaign_targets(
@@ -337,7 +353,12 @@ def assign_campaign_targets(campaign_id: int, body: CampaignTargetsAssignRequest
 
 
 @app.patch("/api/v1/campaigns/{campaign_id}/targets/{customer_id}")
-def update_campaign_target(campaign_id: int, customer_id: int, body: CampaignTargetStatusRequest):
+def update_campaign_target(
+    campaign_id: int,
+    customer_id: int,
+    body: CampaignTargetStatusRequest,
+    _auth=Depends(require_role("CAMPAIGN_MANAGER")),
+):
     try:
         return envelope(
             get_runtime().update_campaign_target_status(campaign_id, customer_id, status=body.status),
@@ -350,12 +371,15 @@ def update_campaign_target(campaign_id: int, customer_id: int, body: CampaignTar
 
 
 @app.post("/api/v1/campaigns/reconcile-targets")
-def reconcile_all_campaign_targets():
+def reconcile_all_campaign_targets(_auth=Depends(require_role("CAMPAIGN_MANAGER", "NOC_OPERATOR"))):
     return envelope(get_runtime().reconcile_campaign_targets(), source="campaign_targets")
 
 
 @app.post("/api/v1/campaigns/{campaign_id}/reconcile-targets")
-def reconcile_single_campaign_targets(campaign_id: int):
+def reconcile_single_campaign_targets(
+    campaign_id: int,
+    _auth=Depends(require_role("CAMPAIGN_MANAGER", "NOC_OPERATOR")),
+):
     try:
         return envelope(get_runtime().reconcile_campaign_targets(campaign_id), source="campaign_targets")
     except KeyError as exc:
@@ -402,7 +426,7 @@ def early_shadow_anomalies(
 
 
 @app.post("/api/v1/anomalies/early-shadow/run")
-def trigger_early_shadow_run():
+def trigger_early_shadow_run(_auth=Depends(require_role("NOC_OPERATOR", "ML_ADMIN"))):
     return envelope(get_runtime().run_early_and_shadow_detection(), source="early_shadow_1m_5m_15m")
 
 
@@ -471,7 +495,11 @@ def incident_detail(incident_id: int):
 
 
 @app.post("/api/v1/incidents/{incident_id}/lifecycle")
-def incident_lifecycle(incident_id: int, body: IncidentLifecycleRequest):
+def incident_lifecycle(
+    incident_id: int,
+    body: IncidentLifecycleRequest,
+    _auth=Depends(require_role("NOC_OPERATOR")),
+):
     try:
         updated = get_runtime().update_incident_lifecycle(
             incident_id,
@@ -487,7 +515,11 @@ def incident_lifecycle(incident_id: int, body: IncidentLifecycleRequest):
 
 
 @app.post("/api/v1/incidents/{incident_id}/review")
-def review_incident(incident_id: int, body: ReviewRequest):
+def review_incident(
+    incident_id: int,
+    body: ReviewRequest,
+    _auth=Depends(require_role("NOC_OPERATOR")),
+):
     try:
         updated = get_runtime().submit_incident_review(
             incident_id,
@@ -523,7 +555,11 @@ def governance_adaptation():
 
 
 @app.post("/api/v1/governance/adaptation/{version}/decision")
-def governance_decision(version: str, body: GovernanceDecisionRequest):
+def governance_decision(
+    version: str,
+    body: GovernanceDecisionRequest,
+    _auth=Depends(require_role("ML_ADMIN")),
+):
     try:
         res = get_runtime().apply_governance_decision(version, action=body.action)
         return envelope(res, source="ad5_governance")
@@ -539,8 +575,16 @@ def pipeline_reconcile():
 
 
 @app.post("/api/v1/pipeline/simulate")
-def pipeline_simulate(body: SimulateRequest):
+def pipeline_simulate(
+    body: SimulateRequest,
+    _auth=Depends(require_role("NOC_OPERATOR", "CAMPAIGN_MANAGER")),
+):
     """Run one realistic 15-min bucket through Stage 1 -> Stage 2 -> Stage 3 live."""
+    if not is_simulation_enabled():
+        raise HTTPException(
+            status_code=403,
+            detail="Simulation endpoint is disabled when SCC_ENV=production",
+        )
     rt = get_runtime()
     now = datetime.now(timezone.utc)
     if body.hour_override is not None:

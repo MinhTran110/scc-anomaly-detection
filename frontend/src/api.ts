@@ -1,7 +1,41 @@
 import type { GlobalFilterState, TimezonePref } from './types'
 
+const SESSION_KEY_API = 'scc_session_api_key'
+const SESSION_KEY_ROLE = 'scc_session_role'
+
+export function getOperatorSession(): { apiKey: string; role: string } {
+  try {
+    return {
+      apiKey: sessionStorage.getItem(SESSION_KEY_API) ?? '',
+      role: sessionStorage.getItem(SESSION_KEY_ROLE) ?? 'NOC_OPERATOR',
+    }
+  } catch {
+    return { apiKey: '', role: 'NOC_OPERATOR' }
+  }
+}
+
+export function setOperatorSession(apiKey: string, role: string): void {
+  try {
+    if (apiKey.trim()) {
+      sessionStorage.setItem(SESSION_KEY_API, apiKey.trim())
+      sessionStorage.setItem(SESSION_KEY_ROLE, role)
+    } else {
+      sessionStorage.removeItem(SESSION_KEY_API)
+      sessionStorage.removeItem(SESSION_KEY_ROLE)
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
 export async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, init)
+  const sess = getOperatorSession()
+  const headers = new Headers(init?.headers ?? {})
+  if (sess.apiKey) {
+    headers.set('X-SCC-API-Key', sess.apiKey)
+    headers.set('X-SCC-Role', sess.role)
+  }
+  const res = await fetch(url, { ...init, headers })
   if (!res.ok) {
     const text = await res.text()
     throw new Error(`${res.status} ${res.statusText}: ${text}`)

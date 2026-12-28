@@ -39,6 +39,9 @@ export interface SavedView {
 export interface HealthData {
   service: string
   status: string
+  env?: 'staging' | 'production'
+  simulation_enabled?: boolean
+  auth_required?: boolean
   os: string
   storage_backend: string
   ml_inference_ready: boolean

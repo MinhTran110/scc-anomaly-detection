@@ -1,11 +1,19 @@
-import React from 'react'
-import { Trash2 } from 'lucide-react'
-import { formatTimestamp } from '../api'
+import React, { useState } from 'react'
+import { Lock, Trash2 } from 'lucide-react'
+import { formatTimestamp, getOperatorSession, setOperatorSession } from '../api'
 import { useFilters } from '../context/FilterContext'
 import type { ThemeMode, TimeRangePreset, TimezonePref } from '../types'
 
 export function SettingsPage() {
-  const { prefs, updatePrefs, savedViews, loadSavedView, deleteSavedView } = useFilters()
+  const { prefs, updatePrefs, savedViews, loadSavedView, deleteSavedView, showToast } = useFilters()
+  const initialSess = getOperatorSession()
+  const [apiKey, setApiKey] = useState(initialSess.apiKey)
+  const [role, setRole] = useState(initialSess.role)
+
+  const saveCredentials = () => {
+    setOperatorSession(apiKey, role)
+    showToast(apiKey.trim() ? `Operator session saved for role ${role} (sessionStorage only)` : 'Operator API key cleared')
+  }
 
   return (
     <div className="grid-12">
@@ -93,6 +101,43 @@ export function SettingsPage() {
             </table>
           </div>
         )}
+      </section>
+
+      <section className="widget span-12">
+        <div className="widget-head">
+          <div>
+            <h2><Lock size={14} style={{ verticalAlign: 'middle', marginRight: 6 }} />Operator RBAC Session (Production Auth)</h2>
+            <p className="muted">
+              Used only when backend sets <code>SCC_AUTH_REQUIRED=true</code>. Stored in browser <code>sessionStorage</code> (cleared when tab closes) and sent via <code>X-SCC-API-Key</code> / <code>X-SCC-Role</code>.
+            </p>
+          </div>
+        </div>
+        <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
+          <select value={role} onChange={(e) => setRole(e.target.value)}>
+            <option value="NOC_OPERATOR">NOC_OPERATOR (Incident Review &amp; Lifecycle)</option>
+            <option value="CAMPAIGN_MANAGER">CAMPAIGN_MANAGER (Campaigns &amp; Targets)</option>
+            <option value="ML_ADMIN">ML_ADMIN (Baseline Promote / Rollback)</option>
+            <option value="ADMIN">ADMIN (Full Platform Access)</option>
+          </select>
+          <input
+            type="password"
+            value={apiKey}
+            onChange={(e) => setApiKey(e.target.value)}
+            placeholder="Enter X-SCC-API-Key (optional in staging)"
+            style={{ width: 280, background: 'var(--bg-surface)', color: 'var(--text-main)', border: '1px solid var(--border-strong)', borderRadius: 5, padding: '5px 8px', fontSize: 12 }}
+          />
+          <button className="btn primary sm" onClick={saveCredentials}>Save Session Key</button>
+          <button
+            className="btn sm"
+            onClick={() => {
+              setApiKey('')
+              setOperatorSession('', 'NOC_OPERATOR')
+              showToast('Operator API key cleared from session')
+            }}
+          >
+            Clear
+          </button>
+        </div>
       </section>
     </div>
   )

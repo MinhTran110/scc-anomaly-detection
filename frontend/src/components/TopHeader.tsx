@@ -1,5 +1,5 @@
 import React from 'react'
-import { Globe, Moon, Play, Sun } from 'lucide-react'
+import { Globe, Lock, Moon, Play, Sun } from 'lucide-react'
 import { useFilters } from '../context/FilterContext'
 import type { HealthData, NavPage } from '../types'
 
@@ -46,6 +46,16 @@ export function TopHeader({
           <span className="status-dot" />
           {health?.status === 'healthy' ? 'API Connected' : 'Connecting...'}
         </span>
+        {health?.env && (
+          <span className={health.env === 'production' ? 'pill purple' : 'pill gray'} title="Backend SCC_ENV runtime mode">
+            {health.env === 'production' ? 'PRODUCTION' : 'STAGING'}
+          </span>
+        )}
+        {health?.auth_required && (
+          <span className="pill amber" title="API-Key RBAC is enforced on write operations">
+            <Lock size={11} /> RBAC ON
+          </span>
+        )}
         {health && (
           <span className={health.reconciliation.mismatch_count === 0 ? 'pill blue' : 'pill red'}>
             Reconcile: {health.reconciliation.status}
@@ -54,14 +64,16 @@ export function TopHeader({
         <span className="pill gray" title="Active display timezone">
           <Globe size={12} /> {prefs.timezone === 'UTC' ? 'UTC' : 'ICT (UTC+7)'}
         </span>
-        <button
-          className="btn sm"
-          disabled={simBusy}
-          onClick={() => onSimulate('sip_503_outage')}
-          title="Ingest one live 15m CDR test batch through the 3-stage pipeline"
-        >
-          <Play size={12} /> Ingest Test Batch
-        </button>
+        {(health?.simulation_enabled ?? true) && (
+          <button
+            className="btn sm"
+            disabled={simBusy}
+            onClick={() => onSimulate('sip_503_outage')}
+            title="Ingest one live 15m CDR test batch through the 3-stage pipeline (disabled in SCC_ENV=production)"
+          >
+            <Play size={12} /> Ingest Test Batch
+          </button>
+        )}
         <button
           className="btn sm"
           onClick={() => updatePrefs({ theme: prefs.theme === 'dark' ? 'light' : 'dark' })}
