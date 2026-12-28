@@ -45,7 +45,38 @@ export function OverviewPage() {
     const times = buckets.map((b) => formatShortTime(b.bucket_time, prefs.timezone))
     return {
       grid: { left: 54, right: 54, top: 48, bottom: 54 },
-      tooltip: { trigger: 'axis' as const },
+      tooltip: {
+        trigger: 'axis' as const,
+        formatter: (params: unknown) => {
+          const list = Array.isArray(params) ? params : [params]
+          const first = list[0] as { dataIndex?: number; axisValueLabel?: string } | undefined
+          const idx = typeof first?.dataIndex === 'number' ? first.dataIndex : -1
+          const b = idx >= 0 ? buckets[idx] : undefined
+          if (!b) return ''
+          const status = b.severities.includes('P1')
+            ? '<span style="color:#ef4444;font-weight:700">P1 CRITICAL</span>'
+            : b.severities.includes('P2')
+            ? '<span style="color:#f59e0b;font-weight:700">P2 SPIKE</span>'
+            : b.severities.includes('ML_RISK')
+            ? '<span style="color:#8b5cf6;font-weight:700">ML RISK</span>'
+            : '<span style="color:#10b981;font-weight:600">NORMAL</span>'
+          const topErr =
+            b.calls_failed > 0 && (b.failed_carrier !== '-' || b.specific_error !== '-')
+              ? `<div style="margin-top:4px;padding-top:4px;border-top:1px solid rgba(148,163,184,0.25);font-size:11px">Top SIP Error: <b>${b.failed_carrier}</b> · <code>${b.specific_error}</code></div>`
+              : ''
+          return [
+            `<div style="min-width:220px;line-height:1.55">`,
+            `<div style="display:flex;justify-content:space-between;gap:12px;margin-bottom:4px;font-weight:600"><span>${first?.axisValueLabel ?? ''}</span>${status}</div>`,
+            `<div style="display:flex;justify-content:space-between;gap:12px"><span><span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:#3b82f6;margin-right:6px"></span>Call Volume</span><b>${b.calls_total.toLocaleString()} calls</b></div>`,
+            `<div style="display:flex;justify-content:space-between;gap:12px;font-size:11.5px;opacity:0.85;padding-left:14px"><span>Answered / Connected</span><span>${b.calls_answered.toLocaleString()} / ${b.calls_connected.toLocaleString()}</span></div>`,
+            `<div style="display:flex;justify-content:space-between;gap:12px"><span><span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:#94a3b8;margin-right:6px"></span>Baseline Mean (Hour Avg)</span><b>${Math.round(b.baseline_mean).toLocaleString()}</b></div>`,
+            `<div style="display:flex;justify-content:space-between;gap:12px;font-size:11.5px;opacity:0.85;padding-left:14px"><span>P2 Upper Limit (2.5σ)</span><span>${Math.round(b.baseline_upper).toLocaleString()}</span></div>`,
+            `<div style="display:flex;justify-content:space-between;gap:12px"><span><span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:#ef4444;margin-right:6px"></span>Technical Failures</span><b style="color:${b.calls_failed > 0 ? '#ef4444' : 'inherit'}">${b.calls_failed.toLocaleString()} SIP errors (${b.failure_rate_pct.toFixed(2)}%)</b></div>`,
+            topErr,
+            `</div>`,
+          ].join('')
+        },
+      },
       legend: { top: 4, itemGap: 18, textStyle: { fontSize: 11.5 } },
       dataZoom: [
         { type: 'inside' as const },

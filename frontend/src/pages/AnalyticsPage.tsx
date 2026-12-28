@@ -56,11 +56,12 @@ export function AnalyticsPage() {
   // Client-side rollup for 15m / Hourly / Daily time-series switch
   const rolledBuckets = useMemo(() => {
     if (granularity === '15m') return buckets
-    const grouped = new Map<string, { total: number; connected: number; failed: number; sampleBucket: string }>()
+    const grouped = new Map<string, { total: number; answered: number; connected: number; failed: number; sampleBucket: string }>()
     for (const b of buckets) {
       const key = granularity === '1h' ? b.bucket_time.slice(0, 13) + ':00:00Z' : b.bucket_time.slice(0, 10) + 'T00:00:00Z'
-      const cur = grouped.get(key) ?? { total: 0, connected: 0, failed: 0, sampleBucket: key }
+      const cur = grouped.get(key) ?? { total: 0, answered: 0, connected: 0, failed: 0, sampleBucket: key }
       cur.total += b.calls_total
+      cur.answered += b.calls_answered
       cur.connected += b.calls_connected
       cur.failed += b.calls_failed
       grouped.set(key, cur)
@@ -68,16 +69,41 @@ export function AnalyticsPage() {
     return Array.from(grouped.values()).map((g) => ({
       bucket_time: g.sampleBucket,
       calls_total: g.total,
+      calls_answered: g.answered,
       calls_connected: g.connected,
       calls_failed: g.failed,
       failure_rate_pct: g.total > 0 ? Number(((100 * g.failed) / g.total).toFixed(2)) : 0,
+      failed_carrier: '-',
+      specific_error: '-',
     }))
   }, [buckets, granularity])
 
   const tsOption = useMemo(
     () => ({
       grid: { left: 54, right: 54, top: 46, bottom: 52 },
-      tooltip: { trigger: 'axis' as const },
+      tooltip: {
+        trigger: 'axis' as const,
+        formatter: (params: unknown) => {
+          const list = Array.isArray(params) ? params : [params]
+          const first = list[0] as { dataIndex?: number; axisValueLabel?: string } | undefined
+          const idx = typeof first?.dataIndex === 'number' ? first.dataIndex : -1
+          const b = idx >= 0 ? rolledBuckets[idx] : undefined
+          if (!b) return ''
+          const topErr =
+            granularity === '15m' && b.calls_failed > 0 && (b.failed_carrier !== '-' || b.specific_error !== '-')
+              ? `<div style="margin-top:4px;padding-top:4px;border-top:1px solid rgba(148,163,184,0.25);font-size:11px">Top SIP Error: <b>${b.failed_carrier}</b> · <code>${b.specific_error}</code></div>`
+              : ''
+          return [
+            `<div style="min-width:215px;line-height:1.55">`,
+            `<div style="font-weight:600;margin-bottom:4px">${first?.axisValueLabel ?? ''}</div>`,
+            `<div style="display:flex;justify-content:space-between;gap:12px"><span><span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:#3b82f6;margin-right:6px"></span>Calls Total</span><b>${b.calls_total.toLocaleString()}</b></div>`,
+            `<div style="display:flex;justify-content:space-between;gap:12px"><span><span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:#10b981;margin-right:6px"></span>Connected / Answered</span><b>${b.calls_connected.toLocaleString()} / ${b.calls_answered.toLocaleString()}</b></div>`,
+            `<div style="display:flex;justify-content:space-between;gap:12px"><span><span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:#ef4444;margin-right:6px"></span>Technical Failures</span><b style="color:${b.calls_failed > 0 ? '#ef4444' : 'inherit'}">${b.calls_failed.toLocaleString()} SIP errors (${b.failure_rate_pct.toFixed(2)}%)</b></div>`,
+            topErr,
+            `</div>`,
+          ].join('')
+        },
+      },
       legend: { top: 4, itemGap: 18 },
       dataZoom: [{ type: 'inside' as const }, { type: 'slider' as const, height: 18, bottom: 6 }],
       xAxis: {

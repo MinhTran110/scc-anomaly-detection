@@ -95,7 +95,23 @@ export function CarriersPage() {
     const ts = detail?.timeseries ?? []
     return {
       grid: { left: 44, right: 40, top: 24, bottom: 32 },
-      tooltip: { trigger: 'axis' as const },
+      tooltip: {
+        trigger: 'axis' as const,
+        formatter: (params: unknown) => {
+          const list = Array.isArray(params) ? params : [params]
+          const first = list[0] as { dataIndex?: number; axisValueLabel?: string } | undefined
+          const idx = typeof first?.dataIndex === 'number' ? first.dataIndex : -1
+          const b = idx >= 0 ? ts[idx] : undefined
+          if (!b) return ''
+          return [
+            `<div style="min-width:195px;line-height:1.55">`,
+            `<div style="font-weight:600;margin-bottom:4px">${first?.axisValueLabel ?? ''}</div>`,
+            `<div style="display:flex;justify-content:space-between;gap:12px"><span>Calls</span><b>${b.calls_total.toLocaleString()}</b></div>`,
+            `<div style="display:flex;justify-content:space-between;gap:12px"><span>Technical Failures</span><b style="color:${b.calls_failed > 0 ? '#ef4444' : 'inherit'}">${b.calls_failed.toLocaleString()} SIP errors (${b.failure_rate_pct.toFixed(2)}%)</b></div>`,
+            `</div>`,
+          ].join('')
+        },
+      },
       xAxis: { type: 'category' as const, data: ts.map((b) => formatShortTime(b.bucket_time, prefs.timezone)) },
       yAxis: [{ type: 'value' as const, name: 'Calls' }, { type: 'value' as const, name: 'Err %' }],
       series: [
