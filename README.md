@@ -1,124 +1,150 @@
-# 📞 SCC Outbound: Real-Time Time-Series Pipeline & Anomaly Detection
+# 📞 SCC Observability: Real-Time Outbound Time-Series Pipeline & Anomaly Detection Platform
 
 [![Python](https://img.shields.io/badge/Python-3.11%2B-blue.svg)](https://www.python.org/)
-[![Docker](https://img.shields.io/badge/Docker-Compose-2496ED.svg)](https://www.docker.com/)
+[![FastAPI](https://img.shields.io/badge/FastAPI-v2%20Observability-009688.svg)](https://fastapi.tiangolo.com/)
+[![React](https://img.shields.io/badge/React%2018-TypeScript%20%2B%20ECharts-61DAFB.svg)](https://react.dev/)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16%20Alpine-336791.svg)](https://www.postgresql.org/)
-[![Redis](https://img.shields.io/badge/Redis-7.2%20Alpine-DC382D.svg)](https://redis.io/)
-[![Streamlit](https://img.shields.io/badge/Streamlit-1.32.2-FF4B4B.svg)](https://streamlit.io/)
-[![Bytewax](https://img.shields.io/badge/Bytewax-0.21.1%20(Shadow)-6B46C1.svg)](https://bytewax.io/)
-[![React](https://img.shields.io/badge/React-Vite%20%2B%20TS%20(Preview)-61DAFB.svg)](https://react.dev/)
+[![Redis](https://img.shields.io/badge/Redis-7.2%20Streams-DC382D.svg)](https://redis.io/)
+[![Docker](https://img.shields.io/badge/Docker-Compose%20v2-2496ED.svg)](https://www.docker.com/)
+[![Tests](https://img.shields.io/badge/Pytest-190%20Passed-2EA44F.svg)](tests/)
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-> **Hệ thống thu thập, tổng hợp chuỗi thời gian (Time-Series Pipeline), giám sát trực ban NOC và phát hiện bất thường đa tầng cho các cuộc gọi đi (Outbound Calls) từ trung tâm liên lạc SCC Contact Center.**
+> **Nền tảng Enterprise Observability, giám sát trực ban NOC, quản trị chiến dịch Outbound và phát hiện bất thường đa tầng cho trung tâm liên lạc SCC Contact Center — kết hợp SQL Aggregation chuẩn làm Official Baseline cùng tầng Shadow ML/Streaming (Early `1m/5m/15m`, `AD2_DYNAMIC`, `HST_RUNTIME_SHADOW`, `ADWIN`).**
 
 ---
 
-## 🏗️ Kiến Trúc Tổng Thể (3 Lớp Tách Biệt)
+## 🔒 Nguyên Tắc Vận Hành Cốt Lõi (Operational Guardrails)
 
-Hệ thống được tổ chức theo nguyên tắc **shadow-first**: giữ vững luồng tổng hợp SQL/PostgreSQL làm nguồn chuẩn chính thức (**Official Baseline**), đồng thời cô lập các nhánh mở rộng (Read-only API/React, Bytewax streaming, ML/Adaptive analytics) để kiểm chứng độc lập trước khi promote.
+Hệ thống tuân thủ nghiêm ngặt kiến trúc **Official Baseline + Shadow-Only AI**:
+
+1. **PostgreSQL SQL Aggregation là nguồn chuẩn duy nhất (Official Baseline):** `public.calls`, `public.calls_stream`, `public.call_timeseries` (khung 15 phút) và `public.call_timeseries_error_detail` là nguồn dữ liệu đối soát chính thức.
+2. **ML & Early Warning chạy hoàn toàn ở chế độ `SHADOW_ONLY`:** `HST_RUNTIME_SHADOW`, `AD2_DYNAMIC`, `ADWIN_DRIFT`, `LEARNING_CONTROLLER` và Early Warning `1m/5m/15m` ghi nhận vào bảng shadow (`007..010`) để kiểm chứng độc lập, **không** ghi đè cảnh báo chính thức.
+3. **Không tự động gửi cảnh báo Production / Telegram:** Mọi tác vụ đánh giá/xác nhận sự cố đi qua quy trình duyệt của trực ban NOC (Human-in-the-Loop).
+4. **Minh bạch nguồn dữ liệu:** Tách bạch rõ trên UI giữa kết quả đánh giá trên dữ liệu thực tế (NOC ground-truth reviews) với các chỉ số kiểm thử offline/synthetic; không giả lập số liệu dịch vụ.
+
+---
+
+## 🏗️ Kiến Trúc Tổng Thể (Enterprise Stack v2)
 
 ```mermaid
 flowchart TB
-    subgraph L1["1. LUỒNG VẬN HÀNH CHÍNH (Official Runtime)"]
-        P["producer.py\n(Sinh CDR 38 khung 15p/ngày\n08:00-17:30, 3 nhà mạng)"]
-        R["Redis Stream :6380\n(scc_call_stream)"]
-        PG[("PostgreSQL :5433\ncalls_stream, calls,\ncall_timeseries,\ncall_timeseries_error_detail")]
-        DR["daily_reporter.py\n(Wilson 95% + Bayes + 2.5σ\n+ Biểu đồ tổng kết 17:30)"]
-        TG["Telegram Bot\n(Alert P1/P2 & Daily Report)"]
-        ST["Streamlit NOC :8501\n(5 trang: Live, Incidents,\nAnalytics, Reports, Health)"]
-        GF["Grafana :3000\n(SQL Observability)"]
+    subgraph L1["1. INGESTION & SINGLE-WRITER CANONICAL PIPELINE"]
+        P["producer.py\n(PRODUCER_MODE=redis_only\nSinh CDR đa kịch bản)"]
+        R["Redis Stream :6380\nscc_call_stream (MAXLEN 100k)\n+ DLQ: scc_call_stream:dlq"]
+        W["stream_consumer_worker.py\n(Sole PostgreSQL Writer,\n15m Rebuild, Target Reconcile,\nShadow 1m/5m/15m + AD2 + HST)"]
+        PG[("PostgreSQL 16 :5433\n25 bảng canonical · Migrations 001..011\ncalls, calls_stream, raw_cdr, call_events,\ncall_timeseries, call_timeseries_error_detail,\ncall_timeseries_campaign, campaigns,\ncampaign_targets, incident_episode_state")]
 
         P -->|"XADD (cdr_contract)"| R
-        P -->|"save_calls_batch + incremental 15m"| PG
-        P -->|"Alert tức thời"| TG
-        PG -->|"Tổng kết 17:30"| DR --> TG
-        PG --> ST
-        PG --> GF
+        R -->|"XREADGROUP / XAUTOCLAIM / XACK"| W
+        W -->|"Canonical Writes + Incremental 15m"| PG
     end
 
-    subgraph L2["2. LỚP API READ-ONLY & REACT (Staging / Song song)"]
-        API["api/read_only_api.py :8001\n(shared_dashboard_queries.py)"]
-        FE["React + Vite :5173\n(Preview read-only qua /api)"]
-        PG --> API --> FE
+    subgraph L2["2. LIVE SHADOW INTELLIGENCE (SHADOW_ONLY)"]
+        SH["early_detection_shadow.py\n• Event-Time 1m/5m/15m Early Warning\n• Leak-Free Prequential AD2_DYNAMIC\n• Prequential HST_RUNTIME_SHADOW\n• ADWIN Drift & Learning Controller"]
+        PGSH[("Canonical Shadow Tables (007..010)\ndetection_shadow_state\ndetection_shadow_alerts\ndetection_latency_samples\ndetection_ground_truth_reviews\nmodel_adaptation_state\nadwin_drift_checkpoints")]
+
+        W --> SH --> PGSH
     end
 
-    subgraph L3["3. LỚP SHADOW & OFFLINE RESEARCH (Cô lập)"]
-        BW["Bytewax (profile p1_5)\nredis_shadow_flow.py\n(1m/5m/15m, watermark, late)"]
-        SQ[("SQLite + JSONL\nsource_ledger.sqlite3\nshadow.sqlite3\nanalytics.jsonl")]
-        SAPI["api/shadow_api.py :8002"]
-        OFF["Offline Analytics (p1_8_evidence)\nAD-2 Temporal Baseline, AD-3 Matrix,\nML IF vs HST, AD-5 Controller"]
+    subgraph L3["3. ENTERPRISE API, RBAC & OBSERVABILITY UI"]
+        API["FastAPI v2 :8001\napi/fastapi_app.py\n• Incident Episode Grouper\n• RBAC API-Key Guard (auth_guard.py)\n• SCC_ENV=staging|production Gate"]
+        NGX["Nginx Reverse Proxy :5173\n(Dynamic Docker DNS resolver\n127.0.0.11 valid=10s)"]
+        FE["React 18 + TypeScript + ECharts\n11-Module Enterprise SPA\n(Datadog / Grafana / Kibana / Sentry UX)"]
 
-        R -->|"group: bytewax_shadow_v1"| BW --> SQ --> SAPI
-        SQ -.->|"read-only"| API
-        OFF -.->|"Hiển thị trong tab Analytics"| ST
+        PG --> API
+        PGSH --> API
+        R -.->|"Lag / Pending / DLQ Telemetry"| API
+        API --> NGX --> FE
+    end
+
+    subgraph L4["4. OPTIONAL / LEGACY PROFILES"]
+        GF["Grafana :3000\n(SQL Observability)"]
+        ST["Streamlit Legacy :8501\n(--profile legacy_ui)"]
+        BW["Bytewax Shadow :8002\n(--profile p1_5)"]
+
+        PG -.-> GF
+        PG -.-> ST
+        R -.-> BW
     end
 ```
 
 ---
 
-## 📈 Lộ Trình & Trạng Thái Các Giai Đoạn Cải Tiến
+## 🖥️ 11 Module Giao Diện Enterprise Observability (`frontend/`)
 
-Chi tiết kế hoạch tổng thể xem tại [docs/CANONICAL_ROADMAP.md](docs/CANONICAL_ROADMAP.md) và [SYSTEM_CHANGE_REPORT.md](SYSTEM_CHANGE_REPORT.md).
+Giao diện xây dựng theo chuẩn vận hành doanh nghiệp (tổng hợp cấu trúc từ **Datadog**, phân tích đa chiều từ **Grafana**, truy vết log từ **Kibana Discover** và điều tra sự cố từ **Sentry**), dùng chung **Global Filter Bar** (`Time Range`, `Custom Date/Time`, `Carrier`, `Error Code`, `Detector`, `Status`, `Data Quality`, `Saved Views`, `Auto-Refresh`, `UTC`):
 
-| Nhóm / Giai đoạn | Phạm vi chính | Trạng thái |
+| # | Module | Chức năng cốt lõi đã vận hành thực tế |
+| :---: | :--- | :--- |
+| **01** | **Overview** | KPI tổng quan (`Total Calls`, `Answered Calls`, `Technical Failure Rate`, `Connection Rate`, `Active Anomalies`, `Data Freshness`) bấm drill-down trực tiếp; biểu đồ `Call Volume & Technical Failure Rate Trend` toàn chiều rộng (`span-12`); Carrier Performance & Recent Anomalies. |
+| **02** | **Carriers** | Xếp hạng và so sánh hiệu suất nhà mạng (`Viettel`, `Vinaphone`, `Mobifone`), tỷ lệ lỗi kỹ thuật SIP, phân bổ mã lỗi và lịch sử xu hướng khi chọn từng nhà mạng. |
+| **03** | **Analytics (DA Workbench)** | Bộ công cụ phân tích nghiệp vụ: đồng bộ bộ lọc `campaign_id` toàn trang, chuyển độ phân giải `15m / Hourly / Daily`, `Short-Call Ratio (≤10s)` kèm `P50/P90/P95`, bảng **Golden Hours Performance Matrix** toàn chiều rộng, Heatmap `Day-of-Week × Hour`, Histogram thời lượng, `Business Dispositions`, `Multi-Carrier Benchmark`, `Agent Leaderboard`, so sánh kỳ trước (`N/A` trung tính khi thiếu dữ liệu kỳ trước) và **Export CSV**. |
+| **04** | **Campaigns** | Quản trị CRUD chiến dịch (`public.campaigns`), gán & tự động đối soát tiến độ khách hàng mục tiêu (`public.campaign_targets` ↔ `public.calls`), nút `Start / Pause / Resume` + `Edit`, xem chuỗi thời gian `call_timeseries_campaign`, phân bổ disposition và danh sách cuộc gọi liên kết (`calls × customers × employees × call_results`). |
+| **05** | **Anomalies** | Danh sách từng bucket bất thường (`P1_4_STATIC`, `AD2_DYNAMIC`, `HST_RUNTIME_SHADOW`), tách rõ Official Baseline vs Shadow ML, duyệt từng bản ghi và liên kết thẳng sang CDR gốc tại `06. Logs & Traces`. |
+| **06** | **Logs & Traces** | Trung tâm truy vấn CDR & Event theo phong cách Kibana/Datadog: tìm theo `Call ID`, `Event ID`, `Carrier`, `Error Code`, `Timestamp`, lọc theo trạng thái xử lý & provenance, mở Detail Drawer xem Raw CDR JSON, timeline xử lý và anomaly liên quan. |
+| **07** | **Incidents** | Quản lý **Incident Episodes** được gom tất định từ các bucket bất thường liền kề (`64` raw anomalies → `21` episodes, giảm ~67% nhiễu cảnh báo), hỗ trợ đầy đủ vòng đời **`OPEN → ACKNOWLEDGED → RESOLVED`**, ghi chú điều tra và đồng bộ duyệt hàng loạt sang toàn bộ bucket thành viên. Sidebar tách riêng badge `05. Anomalies` và `07. Incidents`. |
+| **08** | **ML & Drift** | Giám sát trực tiếp các detector (`P1_4_STATIC`, `AD2_DYNAMIC`, `ML_IF_ONLY`, `ML_ENGINE_FULL`, `HST_RUNTIME_SHADOW`, `ADWIN_DRIFT`, `LEARNING_CONTROLLER`), luồng **Early Warning `1m/5m/15m`**, tín hiệu drift, độ trễ phát hiện (`detection_latency_samples`) và **Live NOC Reviewed Precision** tính từ nhãn duyệt thật của trực ban. |
+| **09** | **Data Quality** | Đối soát Raw CDR ↔ Event ↔ 15m Aggregate Mart (`MATCH / MISMATCH`), theo dõi bản ghi thiếu/trùng/trễ, provenance coverage, **Redis DLQ (`scc_call_stream:dlq`)** và hàng đợi tự phục hồi **`aggregate_rebuild_queue`** trực tiếp. |
+| **10** | **System Health** | Giám sát thực tế các thành phần (`PostgreSQL`, `Redis`, `FastAPI v2`, `Stream Worker`, `Producer`, `Frontend`): CPU, RAM (`psutil`), DB latency, Redis consumer lag/pending, heartbeat và error logs. |
+| **11** | **Settings** | Cài đặt giao diện (`Dark/Light`, múi giờ, chu kỳ auto-refresh, saved filter views) và mục **Operator RBAC Session (Production Auth)** để nhập khóa `X-SCC-API-Key` / `X-SCC-Role` (lưu an toàn trong `sessionStorage`, tự xóa khi đóng tab). |
+
+---
+
+## 📈 Lộ Trình & Các Đợt Cải Tiến Đã Hoàn Thành
+
+| Giai đoạn | Phạm vi chính | Trạng thái |
 | :--- | :--- | :--- |
-| **P1.1 – Reliability & Data Contract** | Sửa lỗi OOM của `producer.py` (append incremental), chuẩn hóa `cdr_contract.py`, `result_mapping.py`, `canonical_metrics.py`, retry/pending Redis, phát hiện xung đột `call_id` và rebuild theo `affected_buckets`. | **Official / Active** |
-| **P1.2 – Carrier & Error Rollups** | Bổ sung bảng `call_timeseries_error_detail` theo hạt `(bucket_time, carrier, error_code)` và các truy vấn đối soát raw vs aggregate. | **Official / Active** |
-| **P1.3 – Campaign Aggregation** | Migration `006_add_campaign_aggregation.sql` và hàm `sync_campaign_aggregation`. Tự động bỏ qua an toàn nếu runtime DB chưa có cột `campaign_id`. | **Deferred (Runtime)** |
-| **P1.4 – Detection Hardening** | Phát hiện mức nhà mạng (Wilson lower bound), state machine vòng đời sự cố (`CANDIDATE → PERSISTENT_CANDIDATE → RECOVERING → RESOLVED`), tương quan hệ thống và schema `007`/`008`. | **Shadow / Opt-in** |
-| **P1.5 – P1.7 – Bytewax Streaming** | Pipeline event-time cô lập (1m/5m/15m, watermark, late correction, `source_ledger` SQLite + `fsync` trước `XACK`, `shadow_store.py`). Fixed-range replay đối soát khớp 100% với SQL (`669/418/10`). | **Shadow-Only (Closed w/ limitations)** |
-| **P1.8 – Data Time Semantics** | Phân tách chế độ `ACCELERATED_SIMULATION` và `WALL_CLOCK_FIXTURE` (`time_mode.py`, `time_semantics.py`), bảo toàn `start_time` và gắn nhãn `FUTURE_DATED_EVENT`. | **Completed (Contract)** |
-| **DDE-1 → DDE-4 – Data Engineering** | Bộ sinh CDR tất định đa kịch bản (`mock_cdr_scenarios.py`), đối soát đa chiều Global/Carrier/Error, cửa sổ 1m/5m/15m + late revision, và phân tích thời lượng + **Golden Hour theo dữ liệu thực tế** (`duration_analytics.py`). | **Closed (Fixture Scope)** |
-| **WS4.0–WS4.5 & AD-1–AD-5 – Adaptive / ML** | Đóng băng SQL feature snapshot (7.976 quan sát), audit P1.4, Temporal Baseline theo giờ/thứ (`temporal_baseline.py`), ma trận đánh giá kịch bản & độ trễ (`ad3_evaluation.py`), so sánh tách bạch 5 nhánh (`P1.4`, `AD-2`, `ML_IF_ONLY`, `ML_ENGINE_FULL`, `HST`), ADWIN drift + Learning Controller + Shadow Model Adaptation (`adwin_drift.py`, `learning_controller.py`, `model_adaptation.py`). | **Offline / Shadow-Only** |
-| **Dashboard Unification, API & React** | Hợp nhất truy vấn chuẩn tại `shared_dashboard_queries.py`, bổ sung `api/read_only_api.py` (`:8001`), `api/shadow_api.py` (`:8002`), giao diện `frontend/` (React/Vite/TS) và chế độ staging `DASHBOARD_DATA_SOURCE=postgres` (`:8502`). | **Staging / Preview** |
+| **P1.1 – P1.4 (Foundation & Baseline)** | Hợp đồng CDR (`cdr_contract.py`), chuẩn hóa kết quả cuộc gọi (`result_mapping.py`, `canonical_metrics.py`), dual-write & incremental aggregation (`db_writer.py`), bảng `call_timeseries_error_detail`, phát hiện Wilson 95% + Z-score 2.5σ + schema `007`/`008`. | **Official / Active** |
+| **P1.5 – P1.8 & DDE-1..4** | Bytewax streaming shadow (`1m/5m/15m`), ngữ nghĩa thời gian (`time_mode.py`), sinh dữ liệu đa kịch bản tất định (`mock_cdr_scenarios.py`), phân tích thời lượng & Golden Hour theo dữ liệu thực tế (`duration_analytics.py`). | **Completed / Shadow** |
+| **WS4 & AD-1..AD-5 (Adaptive ML)** | Temporal Baseline theo khung giờ/ngày (`temporal_baseline.py`), ma trận đánh giá (`ad3_evaluation.py`), so sánh 5 nhánh detector (`comparative_evaluation.py`), ADWIN drift (`adwin_drift.py`), Learning Controller (`learning_controller.py`) và Model Adaptation (`model_adaptation.py`). | **Shadow-Only** |
+| **v2 Enterprise UI & Worker Pipeline** | Di chuyển sang **FastAPI v2 + React 18/TS/ECharts + Nginx**, bổ sung `stream_consumer_worker.py` (drain Redis + DLQ + rebuild queue + mirror `007..010`), sửa precedence biến môi trường Docker, migration `011_cleanup_duplicate_fks.sql`, xây dựng DA Workbench (`03. Analytics`) & quản lý chiến dịch (`04. Campaigns`) kèm đối soát targets tự động. | **Completed & Deployed** |
+| **Go-Live Đợt 1 (`b82fdc6`)** | Kích hoạt trực tiếp `early_detection_shadow.py` (`1m/5m/15m` Early Warning + leak-free prequential `AD2_DYNAMIC` + prequential `HST_RUNTIME_SHADOW` ghi vào bảng `008`), Live NOC Precision trên `08. ML & Drift`, Live Redis DLQ & Rebuild Queue trên `09. Data Quality`, đồng bộ `campaign_id` toàn trang `03. Analytics`. | **Completed & Verified** |
+| **Go-Live Đợt 2 (`9bdfb87`)** | Xây dựng `incident_episodes.py` gom bất thường liền kề thành Incident Episodes (`-67%` alert fatigue), vòng đời `OPEN → ACKNOWLEDGED → RESOLVED` lưu bền vững (`incident_episode_state`), bulk review propagation, tách badge Sidebar và thêm dynamic DNS resolver `127.0.0.11` cho Nginx. | **Completed & Verified** |
+| **Go-Live Đợt 3 (`ae9bb50`)** | **Production Hardening:** chế độ single-writer `PRODUCER_MODE=redis_only`, khóa simulator bằng `SCC_ENV=production` (`HTTP 403` + tự ẩn nút `Ingest Test Batch`), phân quyền ghi RBAC API-Key (`api/auth_guard.py`, `SCC_AUTH_REQUIRED=true`) với 4 vai trò (`NOC_OPERATOR`, `CAMPAIGN_MANAGER`, `ML_ADMIN`, `ADMIN`) và UI `Operator RBAC Session` trên `11. Settings`. | **Completed & Verified** |
 
 ---
 
-## 🧩 Các Thành Phần Chính (System Components)
+## 🛡️ Bảo Mật & Chuyển Đổi Staging → Production (Đợt 3)
 
-| Thành phần | Module / Dịch vụ | Vai trò & Chức năng |
+### 1. Phân quyền RBAC trên các endpoint ghi (`api/auth_guard.py`)
+
+| Vai trò (`X-SCC-Role`) | Biến môi trường API Key | Quyền thao tác ghi được cấp |
 | :--- | :--- | :--- |
-| **Event Generator** | `anomaly_detection_python/producer.py`, `mock_cdr_scenarios.py` | Sinh luồng CDR 38 khung/ngày (08:00–17:30, T2–T6) theo chế độ `legacy_compatible` hoặc profile đa kịch bản tất định (`MOCK_CDR_PROFILE`, `MOCK_CDR_SEED`). |
-| **Data Contract & Metrics** | `cdr_contract.py`, `result_mapping.py`, `canonical_metrics.py` | Xác thực CDR trước khi truyền/lưu; tách bạch `CONNECTED_RESULTS`, `BUSINESS_FAILURE_RESULTS`, `TECHNICAL_FAILURE_RESULTS` (5 mã SIP) và `DROP_TRAFFIC`. |
-| **Message Broker** | `stream_engine.py` / `scc_redis` (`:6380`) | Đệm sự kiện trên Redis Stream (`scc_call_stream`), hỗ trợ Consumer Group, retry có giới hạn, đọc pending và `XAUTOCLAIM`. |
-| **Storage & Reconciliation** | `db_writer.py` / `scc_postgres` (`:5433`) | Dual-write PostgreSQL, chống ghi đè xung đột `call_id`, tổng hợp incremental theo `affected_buckets` sang `call_timeseries` và `call_timeseries_error_detail`, cung cấp các hàm `reconcile_*`. |
-| **Statistical & ML Analytics** | `daily_reporter.py`, `ml_inference_engine.py`, `entity_detection.py` | Quét ngưỡng động Wilson 95% + sàn mẫu + Z-score 2.5σ, xuất biểu đồ 17:30 gửi Telegram (`exported_reports.json`), cùng nhánh thử nghiệm Isolation Forest (`models/*.joblib`). |
-| **NOC Dashboard (Streamlit)** | `dashboard_monitor.py`, `dashboard_data.py` (`:8501` / `:8502`) | Giao diện 5 trang: **Live Operations**, **Incidents** (Error Investigation + System Component Map), **Analytics** (kèm `Shadow Analytics Evidence`), **Reports** (ASR/ACD/SLA, Carrier Scorecard), **System Health**. |
-| **Read-Only API & React** | `shared_dashboard_queries.py`, `api/read_only_api.py` (`:8001`), `frontend/` (`:5173`) | Cổng truy vấn read-only thống nhất từ PostgreSQL (và SQLite shadow) cho giao diện React preview; không ghi DB và không kích hoạt cảnh báo. |
-| **Bytewax Shadow Pipeline** | `streaming/`, `Dockerfile.bytewax`, `api/shadow_api.py` (`:8002`) | Dịch vụ opt-in (`--profile p1_5`) xử lý event-time 1m/5m/15m, lưu durable ledger SQLite và đối soát song song với SQL official. |
-| **Observability** | `grafana/` (`:3000`) | Dashboard Grafana kết nối trực tiếp PostgreSQL phục vụ theo dõi vận hành. |
+| `NOC_OPERATOR` | `SCC_API_KEY_NOC` | Duyệt anomaly, chuyển trạng thái Incident (`OPEN / ACKNOWLEDGED / RESOLVED`), bulk review. |
+| `CAMPAIGN_MANAGER` | `SCC_API_KEY_CAMPAIGN` | Tạo/cập nhật chiến dịch, gán targets, chạy đối soát `reconcile-targets`. |
+| `ML_ADMIN` | `SCC_API_KEY_ML` | Chạy tác vụ kiểm thử/điều hành shadow ML & rebuild queue. |
+| `ADMIN` | `SCC_API_KEY_ADMIN` | Toàn quyền mọi endpoint ghi. |
+
+- Khi `SCC_AUTH_REQUIRED=false` (mặc định ở Staging): cho phép thao tác kiểm thử mà không cần key; `TopHeader` hiển thị nhãn `STAGING`.
+- Khi `SCC_AUTH_REQUIRED=true`: mọi request ghi thiếu/sai `X-SCC-API-Key` trả `401 Unauthorized`, sai vai trò trả `403 Forbidden`; `TopHeader` hiển thị nhãn `RBAC ON`.
+- Khi `SCC_ENV=production`: `POST /api/v1/pipeline/simulate` luôn trả `403 Forbidden` và nút `Ingest Test Batch` bị ẩn hoàn toàn khỏi giao diện.
+
+### 2. Chế độ Ingestion Single-Writer (`PRODUCER_MODE`)
+
+- **`PRODUCER_MODE=redis_only` (mặc định trên Docker Compose v2):** `producer.py` chỉ đẩy CDR vào Redis Stream (`scc_call_stream`); `scc_worker` là **sole canonical writer** ghi PostgreSQL, tái dựng bucket 15m, đối soát targets và chạy shadow detection — loại bỏ double-write và giảm ~50% tải ghi DB.
+- **`PRODUCER_MODE=dual_legacy`:** giữ hành vi cũ (producer ghi song song Redis + PostgreSQL) khi cần chạy độc lập không có worker.
 
 ---
 
-## 🗄️ Cơ Sở Dữ Liệu & Migrations
+## 🗄️ Cơ Sở Dữ Liệu & Migrations (`001..011`)
 
-- **Schema cốt lõi (`timeseries.sql`):**
-  - Bảng quan hệ: `customers`, `employees`, `campaigns`, `campaign_targets`, `call_results`, `calls`.
-  - Bảng luồng & chuỗi thời gian chính thức: `calls_stream`, `call_timeseries` (lưới 15 phút + zero-imputation), `call_timeseries_error_detail` (chi tiết theo nhà mạng & mã lỗi).
-  - Tập mã lỗi kỹ thuật canonical (`TECHNICAL_FAILURE_RESULTS`): `503_CONGESTION`, `500_SERVER_ERROR`, `504_GATEWAY_TIMEOUT`, `429_TOO_MANY_REQUESTS`, `408_REQUEST_TIMEOUT`.
-- **Migrations theo phiên bản (`migrations/`):**
-  - `001_add_incidents.sql` — Bảng demo `incidents`.
-  - `002_consistency_and_recovery.sql` & `003_calls_bigint_dependency_safe.sql` — Chuẩn hóa `calls.call_id` sang `BIGINT`, đồng bộ `employee_id` và default `NOT NULL`.
-  - `004_add_timeseries_error_detail.sql` — Bảng `call_timeseries_error_detail`.
-  - `005_aggregate_rebuild_control.sql` — Bảng `schema_migrations` và hàng đợi `aggregate_rebuild_queue`.
-  - `006_add_campaign_aggregation.sql` — Cột `calls_stream.campaign_id` và bảng `call_timeseries_campaign` *(deferred ở runtime)*.
-  - `007_ground_truth_review.sql` & `008_shadow_state_alert_latency.sql` — Các bảng review/shadow state/latency của P1.4 *(opt-in)*.
-  - `009_add_model_adaptation_state.sql` & `010_add_adwin_checkpoints.sql` *(kèm script `_down.sql`)* — Trạng thái shadow model adaptation và checkpoint ADWIN của AD-5 *(opt-in)*.
+PostgreSQL 16 (`scc_calls`) lưu trữ **25 bảng canonical** chia làm 4 nhóm:
 
-> **Nguồn chuẩn Dashboard:** Qua đối soát thực tế ([SOURCE_UNIFICATION_CLOSURE_REPORT.md](docs/frontend/SOURCE_UNIFICATION_CLOSURE_REPORT.md)), PostgreSQL (`public.calls_stream` & `public.call_timeseries`) là nguồn dữ liệu canonical; `stream_buffer.csv` chỉ giữ vai trò buffer/chẩn đoán cũ.
+- **Nghiệp vụ & Chiến dịch:** `customers`, `employees`, `campaigns`, `campaign_targets`, `call_results`, `calls`.
+- **Chuỗi thời gian chính thức (Official Baseline):** `calls_stream`, `raw_cdr`, `call_events`, `call_timeseries` (lưới 15 phút + zero-imputation), `call_timeseries_error_detail` (theo nhà mạng & 5 mã lỗi kỹ thuật SIP chuẩn: `503_CONGESTION`, `500_SERVER_ERROR`, `504_GATEWAY_TIMEOUT`, `429_TOO_MANY_REQUESTS`, `408_REQUEST_TIMEOUT`), `call_timeseries_campaign`, `aggregate_rebuild_queue`.
+- **Quản trị Sự cố & Phản hồi Trực ban:** `incident_episode_state`, `detection_ground_truth_reviews`, `incidents`.
+- **Tầng Shadow ML & Drift (`SHADOW_ONLY`):** `detection_shadow_state`, `detection_shadow_alerts`, `detection_latency_samples`, `model_adaptation_state`, `adwin_drift_checkpoints`.
 
----
-
-## 📐 Ma Trận Phát Hiện Bất Thường (Official P1.4 Baseline)
-
-`daily_reporter.py` đọc tham số từ `anomaly_detection_python/baseline_profile.json` và đánh giá trên từng khung 15 phút đã hoàn tất:
-
-| Cấp độ | Sự cố | Điều kiện kích hoạt | Hành động trực ban (SOP) |
-| :---: | :--- | :--- | :--- |
-| **🔴 P1** | **Sập Lưu Lượng PBX** | `calls_total <= 15` VÀ `mu_h >= 50` trong giờ làm việc | Kiểm tra container/dịch vụ tổng đài PBX, auto-dialer và kết nối mạng nội bộ. |
-| **🔴 P1** | **Lỗi Hạ Tầng SIP Trunk** | `error_rate >= dynamic_threshold` (Wilson 95%, kẹp `[0.08, 0.40]`) VÀ đạt sàn `MIN_CALL_FLOOR`, `MIN_FAIL_FLOOR` | Xác định nhà mạng & mã lỗi tại `call_timeseries_error_detail`, chuyển hướng Trunk dự phòng (Failover) và báo NOC đối tác. |
-| **🟡 P2** | **Đột Biến Tải Chiến Dịch** | `calls_total >= upper_limit` HOẶC (`zscore >= 2.5` VÀ đạt sàn `MIN_SPIKE_VOLUME_FLOOR`) | Điều phối tốc độ quay số (pacing rate), kiểm tra số kênh đồng thời trên SBC và tài nguyên PBX. |
-| **🟢 Normal** | **Bình Thường** | Các chỉ số nằm trong vùng an toàn | Tiếp tục giám sát tự động. |
+Danh sách migrations theo phiên bản trong `migrations/`:
+- `001_add_incidents.sql` — Bảng sự cố cơ bản.
+- `002_consistency_and_recovery.sql` & `003_calls_bigint_dependency_safe.sql` — Chuẩn hóa `calls.call_id` sang `BIGINT` và ràng buộc toàn vẹn.
+- `004_add_timeseries_error_detail.sql` — Bảng chi tiết lỗi theo `(bucket_time, carrier, error_code)`.
+- `005_aggregate_rebuild_control.sql` — `schema_migrations` và `aggregate_rebuild_queue`.
+- `006_add_campaign_aggregation.sql` — `calls_stream.campaign_id` và `call_timeseries_campaign`.
+- `007_ground_truth_review.sql` — Bảng duyệt ground-truth của NOC (`detection_ground_truth_reviews`).
+- `008_shadow_state_alert_latency.sql` — `detection_shadow_state`, `detection_shadow_alerts`, `detection_latency_samples`.
+- `009_add_model_adaptation_state.sql` & `010_add_adwin_checkpoints.sql` *(kèm `_down.sql`)* — Trạng thái shadow model adaptation và checkpoint ADWIN.
+- `011_cleanup_duplicate_fks.sql` — Dọn dẹp khóa ngoại trùng lặp trong quá trình init/migrate lặp lại.
 
 ---
 
@@ -126,99 +152,128 @@ Chi tiết kế hoạch tổng thể xem tại [docs/CANONICAL_ROADMAP.md](docs/
 
 ```text
 scc-anomaly-detection/
-├── docker-compose.yml                  # PostgreSQL 16, Redis 7.2, Dashboard, Producer, Read-only API, Grafana, Bytewax (profile p1_5)
-├── Dockerfile                          # Image Python 3.11 cho Dashboard / Producer / Read-only API
-├── Dockerfile.bytewax                  # Image riêng cho Bytewax 0.21.1 shadow pipeline
-├── requirements.txt                    # Thư viện Python khóa phiên bản cho runtime chính
-├── requirements-bytewax.txt            # Thư viện tách biệt cho Bytewax shadow
-├── timeseries.sql                      # Schema PostgreSQL + seed data + truy vấn tổng hợp/đối soát
-├── shared_dashboard_queries.py         # Tập truy vấn SQL read-only dùng chung cho API & Dashboard
-├── SYSTEM_CHANGE_REPORT.md             # Báo cáo các thay đổi giao diện, producer và DB
+├── docker-compose.yml                      # Stack v2: PostgreSQL 16, Redis 7.2, db_init, fastapi_v2, worker, producer, frontend (Nginx), grafana + profiles (legacy_ui, p1_5)
+├── Dockerfile                              # Image Python 3.11 cho FastAPI v2 / Worker / Producer
+├── Dockerfile.bytewax                      # Image riêng cho Bytewax 0.21.1 shadow pipeline
+├── requirements.txt                        # Thư viện Python khóa phiên bản (FastAPI, scikit-learn 1.4.1.post1, psutil, psycopg2, redis...)
+├── timeseries.sql                          # Schema PostgreSQL + seed data + hàm tổng hợp/đối soát
+├── shared_dashboard_queries.py             # Tập truy vấn SQL chuẩn dùng chung cho API & Dashboard
 │
-├── anomaly_detection_python/           # Core pipeline, detection & offline analytics
-│   ├── producer.py                     # Bộ sinh CDR + đẩy Redis + ghi DB incremental
-│   ├── mock_cdr_scenarios.py           # Bộ sinh kịch bản CDR tất định (DDE-1/P1.8)
-│   ├── cdr_contract.py                 # Xác thực & serialize hợp đồng CDR
-│   ├── result_mapping.py               # Phân loại mã kết quả cuộc gọi canonical
-│   ├── canonical_metrics.py            # Công thức đếm/tỷ lệ chuẩn dùng chung
-│   ├── stream_engine.py                # Redis Stream client (XADD, XREADGROUP, XAUTOCLAIM, XACK)
-│   ├── db_writer.py                    # Dual-write PostgreSQL, incremental aggregation & reconciliation
-│   ├── daily_reporter.py               # Wilson 95%, Z-score 2.5σ, vẽ & gửi báo cáo ngày 17:30
-│   ├── dashboard_monitor.py            # Streamlit NOC Dashboard (5 trang + Shadow Analytics)
-│   ├── dashboard_data.py               # Helper truy vấn PostgreSQL giới hạn khung thời gian
-│   ├── telegram_notifier.py            # Gửi cảnh báo HTML & ảnh PNG qua Telegram Webhook
-│   ├── entity_detection.py             # Phát hiện shadow mức carrier & vòng đời sự cố (P1.4)
-│   ├── p1_4_hardening.py / _repository.py # Hợp đồng review, latency & repository P1.4
-│   ├── ml_baseline_trainer.py          # Huấn luyện baseline 24h -> baseline_profile.json
-│   ├── ml_train_pipeline.py            # Pipeline huấn luyện Isolation Forest
-│   ├── ml_inference_engine.py          # Suy luận thời gian thực Isolation Forest + fail-safe rules
-│   ├── temporal_baseline.py            # Baseline theo giờ-trong-ngày & thứ-trong-tuần (AD-2)
-│   ├── duration_analytics.py           # Phân tích thời lượng & Golden Hour theo dữ liệu (DDE-4)
-│   ├── ad3_evaluation.py               # Đánh giá ground-truth, detection delay & recovery (AD-3)
-│   ├── comparative_evaluation.py       # Khung so sánh tách bạch P1.4 / AD-2 / ML / HST
-│   ├── adwin_drift.py                  # Phát hiện drift ADWIN + checkpoint store (AD-5)
-│   ├── learning_controller.py          # Shadow-only controller khuyến nghị review drift (AD-5)
-│   ├── model_adaptation.py             # Đánh giá ứng viên model adaptation ở chế độ shadow (AD-5)
-│   └── time_mode.py                    # Metadata chế độ thời gian P1.8
+├── api/                                    # Backend API & Security Guard
+│   ├── fastapi_app.py                      # FastAPI v2 (:8001) phục vụ toàn bộ 11 module UI, Campaign CRUD, Incident lifecycle, Shadow & Telemetry
+│   ├── auth_guard.py                       # Production env gate (SCC_ENV) & Role-Based API-Key Guard (SCC_AUTH_REQUIRED)
+│   ├── read_only_api.py                    # Read-only HTTP adapter (legacy/compat)
+│   └── shadow_api.py                       # Shadow SQLite API (:8002, profile p1_5)
 │
-├── api/                                # Read-only HTTP adapters
-│   ├── read_only_api.py                # API cổng 8001 (PostgreSQL + Bytewax shadow)
-│   └── shadow_api.py                   # API cổng 8002 (chỉ đọc SQLite shadow)
+├── anomaly_detection_python/               # Core Pipeline, Worker, Detection & Shadow ML
+│   ├── producer.py                         # Bộ sinh CDR (PRODUCER_MODE=redis_only|dual_legacy)
+│   ├── stream_consumer_worker.py           # Sole canonical DB writer: drain Redis + DLQ + rebuild 15m + reconcile targets + shadow loop
+│   ├── early_detection_shadow.py           # Live 1m/5m/15m Event-Time Early Warning + leak-free AD2_DYNAMIC + prequential HST_RUNTIME_SHADOW
+│   ├── incident_episodes.py                # Deterministic Incident Episode Grouper + OPEN/ACK/RESOLVED lifecycle
+│   ├── mock_cdr_scenarios.py               # Bộ sinh kịch bản CDR tất định (đa profile & seed)
+│   ├── cdr_contract.py / result_mapping.py / canonical_metrics.py
+│   ├── stream_engine.py                    # Redis Stream client (MAXLEN 100k, XREADGROUP, XAUTOCLAIM, DLQ)
+│   ├── db_writer.py                        # Canonical PostgreSQL writes, incremental 15m aggregation & reconciliation
+│   ├── daily_reporter.py                   # Official baseline Wilson 95% + Z-score 2.5σ + báo cáo cuối ngày
+│   ├── temporal_baseline.py                # AD-2 Temporal Baseline (giờ-trong-ngày × thứ-trong-tuần)
+│   ├── duration_analytics.py               # Phân tích thời lượng, Short-Call Ratio & Golden Hours
+│   ├── adwin_drift.py / learning_controller.py / model_adaptation.py
+│   ├── entity_detection.py / p1_4_hardening.py / p1_4_hardening_repository.py
+│   └── ml_baseline_trainer.py / ml_train_pipeline.py / ml_inference_engine.py
 │
-├── frontend/                           # Giao diện React + Vite + TypeScript (read-only preview)
-├── streaming/                          # Bytewax event-time flow, ledger, shadow store & reconciliation
-├── migrations/                         # 001..010 SQL migrations theo phiên bản (kèm rollback cho 009/010)
-├── grafana/                            # Datasource & dashboard provisioning cho Grafana
-├── scripts/                            # Script audit, acceptance, replay, đối soát & staging
-├── tests/                              # Bộ kiểm thử tự động pytest (unit/contract/acceptance)
-├── p1_8_evidence/                      # Các artifact JSON tổng hợp phục vụ Shadow Analytics
-└── docs/                               # Tài liệu kiến trúc, closure report, frontend spec & Git workflow
+├── frontend/                               # React 18 + Vite + TypeScript + Apache ECharts + Nginx
+│   ├── Dockerfile                          # Multi-stage build (Node 20 -> Nginx Alpine)
+│   ├── nginx.conf                          # SPA routing + /api proxy với dynamic Docker DNS (127.0.0.11 valid=10s)
+│   └── src/
+│       ├── api.ts / types.ts               # API client tự gắn X-SCC-API-Key & X-SCC-Role từ sessionStorage
+│       ├── components/                     # Sidebar, TopHeader (STAGING/PRODUCTION + RBAC ON), GlobalFilterBar, ECharts wrappers
+│       └── pages/                          # 11 pages: Overview, Carriers, Analytics, Campaigns, Anomalies, LogsExplorer, Incidents, MLDrift, DataQuality, SystemHealth, Settings
+│
+├── migrations/                             # 001..011 SQL migrations theo phiên bản
+├── streaming/                              # Bytewax event-time shadow flow (opt-in profile p1_5)
+├── grafana/                                # Datasource & dashboard provisioning cho Grafana
+├── scripts/                                # Script khởi tạo DB (init_and_verify_pg.py), audit, replay & đối soát
+├── tests/                                  # Bộ kiểm thử tự động pytest (190 test cases pass)
+└── docs/                                   # Tài liệu kiến trúc, closure reports & Git workflow
 ```
 
 ---
 
 ## 🚀 Hướng Dẫn Cài Đặt & Vận Hành
 
-### 1. Khởi chạy cụm dịch vụ chính bằng Docker Compose
+### 1. Chạy cụm Enterprise Stack v2 (Staging mặc định)
 
 ```bash
-git clone https://github.com/MinhTran110/scc-anomaly-detection.git
+git clone -b feat/fastapi-react-v2 https://github.com/MinhTran110/scc-anomaly-detection.git
 cd scc-anomaly-detection
 
 cp .env.example .env
-docker compose up -d
+# Khởi chạy hạ tầng + API v2 + Worker + React Frontend (chưa bật producer tự động)
+docker compose up -d db redis db_init fastapi_v2 worker frontend
 ```
 
-Các cổng truy cập mặc định:
-- **Streamlit NOC Dashboard:** `http://localhost:8501`
-- **Read-Only API:** `http://127.0.0.1:8001/api/v1/health`
-- **Grafana Dashboard:** `http://localhost:3000` (`admin` / `admin`)
-- **PostgreSQL:** `localhost:5433` (`scc_calls`)
-- **Redis:** `localhost:6380`
+Các điểm truy cập mặc định:
+- **SCC Enterprise Observability UI (React + Nginx):** `http://localhost:5173`
+- **FastAPI v2 Health & OpenAPI Docs:** `http://localhost:8001/api/v1/health` · `http://localhost:8001/docs`
+- **PostgreSQL 16:** `localhost:5433` (`scc_calls`)
+- **Redis 7.2:** `localhost:6380`
+- **Grafana (tùy chọn):** `docker compose up -d grafana` → `http://localhost:3000` (`admin` / `admin`)
 
-### 2. Chạy Streamlit Staging (PostgreSQL-only) & React Preview
+Để chạy hoặc tạm dừng luồng sinh CDR giả lập (`PRODUCER_MODE=redis_only`):
 
 ```bash
-# Streamlit staging đọc trực tiếp PostgreSQL ở cổng 8502 (không ảnh hưởng :8501)
-bash scripts/run_streamlit_staging.sh
+docker compose up -d producer    # Bắt đầu đẩy CDR vào Redis Stream
+docker compose stop producer     # Tạm dừng producer (worker & UI vẫn hoạt động bình thường)
+```
 
-# React read-only preview ở cổng 5173 (proxy /api -> localhost:8001)
+### 2. Chuyển sang chế độ Production (Khóa Simulator + Bật RBAC)
+
+**Linux / macOS (Bash):**
+```bash
+export SCC_ENV=production
+export SCC_AUTH_REQUIRED=true
+export PRODUCER_MODE=redis_only
+export SCC_API_KEY_NOC="replace-with-noc-secret"
+export SCC_API_KEY_CAMPAIGN="replace-with-campaign-secret"
+export SCC_API_KEY_ML="replace-with-ml-secret"
+export SCC_API_KEY_ADMIN="replace-with-admin-secret"
+docker compose up -d --build fastapi_v2 worker frontend
+```
+
+**Windows (PowerShell):**
+```powershell
+$env:SCC_ENV = "production"
+$env:SCC_AUTH_REQUIRED = "true"
+$env:PRODUCER_MODE = "redis_only"
+$env:SCC_API_KEY_NOC = "replace-with-noc-secret"
+$env:SCC_API_KEY_CAMPAIGN = "replace-with-campaign-secret"
+$env:SCC_API_KEY_ML = "replace-with-ml-secret"
+$env:SCC_API_KEY_ADMIN = "replace-with-admin-secret"
+docker compose up -d --build fastapi_v2 worker frontend
+```
+
+> Sau khi bật `SCC_AUTH_REQUIRED=true`, mở **`11. Settings → Operator RBAC Session (Production Auth)`** trên trình duyệt, chọn vai trò tương ứng và nhập API key để thực hiện các thao tác duyệt sự cố hoặc quản lý chiến dịch.
+
+### 3. Các Profile mở rộng (Opt-in)
+
+```bash
+# Bytewax Shadow Pipeline (cổng 8002)
+docker compose --profile p1_5 up -d bytewax bytewax_shadow_api
+
+# Giao diện Streamlit Legacy (cổng 8501)
+docker compose --profile legacy_ui up -d dashboard
+```
+
+### 4. Chạy bộ kiểm thử tự động & build Frontend
+
+```bash
+# Chạy toàn bộ test suite (190 passed)
+python -m pytest -q
+
+# Kiểm tra TypeScript & production bundle cho Frontend
 cd frontend
 npm install
-npm run dev
-```
-
-### 3. Chạy Bytewax Shadow Pipeline (Opt-in)
-
-```bash
-docker compose --profile p1_5 up -d bytewax bytewax_shadow_api
-# Kiểm tra shadow observations tại http://127.0.0.1:8002/api/v1/shadow/observations
-```
-
-### 4. Chạy bộ kiểm thử tự động
-
-```bash
-python -m pytest -q
+npm run build
 ```
 
 ---
@@ -238,5 +293,5 @@ python -m pytest -q
 ## 👤 Tác Giả & Bản Quyền
 
 - **Tác giả:** [MinhTran110](https://github.com/MinhTran110)
-- **Dự án:** SCC Outbound Time-Series Pipeline & Real-Time Anomaly Detection
+- **Dự án:** SCC Outbound Time-Series Pipeline & Enterprise Anomaly Detection Platform
 - **Giấy phép:** [MIT License](LICENSE)
