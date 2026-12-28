@@ -2483,3 +2483,50 @@ class PipelineRuntime:
             if not row:
                 raise KeyError(f"target ({campaign_id}, {customer_id}) not found")
         return dict(row)
+
+    def reconcile_campaign_targets(self, campaign_id: int | None = None) -> dict[str, Any]:
+        updated = 0
+        with self._lock:
+            q = "SELECT campaign_id, customer_id, status FROM campaign_targets" + (" WHERE campaign_id = ?" if campaign_id is not None else "")
+            tgts = self._conn.execute(q, ([int(campaign_id)] if campaign_id is not None else [])).fetchall()
+            for t in tgts:
+                if t["status"] == "declined":
+                    continue
+                calls = self._conn.execute(
+                    "SELECT result_code FROM calls_stream WHERE campaign_id = ? AND customer_id = ?",
+                    (t["campaign_id"], t["customer_id"]),
+                ).fetchall()
+                codes = [str(c["result_code"]) for c in calls]
+                if not codes:
+                    new_s = "queued"
+                elif any(c in ("ANSWERED", "NOT_INTERESTED") for c in codes):
+                    new_s = "done"
+                elif any(c in ("NO_ANSWER", "BUSY", "CALLBACK_REQUESTED", "VOICEMAIL") for c in codes):
+                    new_s = "in_progress"
+                elif sum(1 for c in codes if c in TECHNICAL_FAILURE_RESULTS) >= 3:
+                    new_s = "failed"
+                else:
+                    new_s = "in_progress"
+                if new_s != t["status"]:
+                    self._conn.execute(
+                        "UPDATE campaign_targets SET status = ? WHERE campaign_id = ? AND customer_id = ?",
+                        (new_s, t["campaign_id"], t["customer_id"]),
+                    )
+                    updated += 1
+            self._conn.commit()
+            dist_rows = self._conn.execute(
+                "SELECT status, COUNT(*) AS cnt FROM campaign_targets" + (" WHERE campaign_id = ?" if campaign_id is not None else "") + " GROUP BY status",
+                ([int(campaign_id)] if campaign_id is not None else []),
+            ).fetchall()
+        dist = {str(r["status"]): int(r["cnt"]) for r in dist_rows}
+        return {
+            "campaign_id": int(campaign_id) if campaign_id is not None else None,
+            "updated": updated,
+            "distribution": {
+                "done": dist.get("done", 0),
+                "in_progress": dist.get("in_progress", 0),
+                "queued": dist.get("queued", 0),
+                "failed": dist.get("failed", 0),
+                "declined": dist.get("declined", 0),
+            },
+        }

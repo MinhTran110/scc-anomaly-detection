@@ -337,6 +337,19 @@ def update_campaign_target(campaign_id: int, customer_id: int, body: CampaignTar
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+@app.post("/api/v1/campaigns/reconcile-targets")
+def reconcile_all_campaign_targets():
+    return envelope(get_runtime().reconcile_campaign_targets(), source="campaign_targets")
+
+
+@app.post("/api/v1/campaigns/{campaign_id}/reconcile-targets")
+def reconcile_single_campaign_targets(campaign_id: int):
+    try:
+        return envelope(get_runtime().reconcile_campaign_targets(campaign_id), source="campaign_targets")
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
 @app.get("/api/v1/anomalies")
 def list_anomalies(
     range: RangeParam = Query(default="all"),

@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react'
-import { Edit3, FileSearch, Play, Plus, Users } from 'lucide-react'
+import { Edit3, FileSearch, Pause, Play, Plus, RefreshCw, Users } from 'lucide-react'
 import { apiFetch, formatShortTime, formatTimestamp } from '../api'
 import { DetailDrawer } from '../components/DetailDrawer'
 import { EChartBox } from '../components/EChartBox'
@@ -156,18 +156,35 @@ export function CampaignsPage() {
     triggerRefresh()
   }
 
-  const simulateForCampaign = async (campaignId: number) => {
+  const toggleCampaignLifecycle = async (c: CampaignItem) => {
+    const nextStatus: CampaignItem['status'] = c.status === 'running' ? 'paused' : 'running'
     setBusy(true)
     try {
-      const res = await apiFetch<{ inserted: number; reconciliation_mismatches: number }>(
-        '/api/v1/pipeline/simulate',
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ scenario: 'normal', campaign_id: campaignId }),
-        }
+      await apiFetch(`/api/v1/campaigns/${c.campaign_id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ status: nextStatus }),
+      })
+      showToast(`Campaign #${c.campaign_id} status changed: ${c.status} → ${nextStatus}`)
+      triggerRefresh()
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const reconcileTargets = async (campaignId?: number) => {
+    setBusy(true)
+    try {
+      const url = campaignId
+        ? `/api/v1/campaigns/${campaignId}/reconcile-targets`
+        : '/api/v1/campaigns/reconcile-targets'
+      const res = await apiFetch<{
+        updated: number
+        distribution: { done: number; in_progress: number; queued: number; failed: number; declined: number }
+      }>(url, { method: 'POST' })
+      showToast(
+        `Synced ${res.updated} target(s) from actual calls · Done: ${res.distribution.done} · In Progress: ${res.distribution.in_progress} · Queued: ${res.distribution.queued}`
       )
-      showToast(`Generated ${res.inserted} CDRs linked to Campaign #${campaignId} · Reconcile mismatches: ${res.reconciliation_mismatches}`)
       triggerRefresh()
     } finally {
       setBusy(false)
@@ -250,6 +267,14 @@ export function CampaignsPage() {
               <option value="completed">completed</option>
               <option value="canceled">canceled</option>
             </select>
+            <button
+              className="btn sm"
+              disabled={busy}
+              onClick={() => reconcileTargets()}
+              title="Reconcile campaign_targets status (done / in_progress / failed) from actual call records"
+            >
+              <RefreshCw size={13} /> Sync Targets
+            </button>
             <button className="btn sm primary" onClick={openCreate}>
               <Plus size={13} /> New Campaign
             </button>
@@ -296,9 +321,23 @@ export function CampaignsPage() {
                       {c.start_date.slice(0, 10)}
                       <div className="muted" style={{ fontSize: 11 }}>→ {c.end_date ? c.end_date.slice(0, 10) : 'Ongoing'}</div>
                     </td>
-                    <td style={{ whiteSpace: 'nowrap' }}>
-                      <b>{c.targets_done}/{c.targets_total}</b> done
-                      <div className="muted" style={{ fontSize: 11 }}>{c.targets_queued} queued · {c.target_completion_pct}%</div>
+                    <td style={{ minWidth: 132 }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11.5 }}>
+                        <b>{c.targets_done}/{c.targets_total}</b>
+                        <span className={c.target_completion_pct >= 80 ? 'c-green' : 'muted'}>{c.target_completion_pct}%</span>
+                      </div>
+                      <div style={{ height: 5, borderRadius: 3, background: 'var(--border)', overflow: 'hidden', margin: '4px 0' }}>
+                        <div
+                          style={{
+                            width: `${Math.min(100, c.target_completion_pct)}%`,
+                            height: '100%',
+                            background: c.target_completion_pct >= 80 ? 'var(--green)' : 'var(--accent)',
+                          }}
+                        />
+                      </div>
+                      <div className="muted" style={{ fontSize: 10.5 }}>
+                        {c.targets_in_progress} active · {c.targets_queued} queued
+                      </div>
                     </td>
                     <td><b>{c.calls_total.toLocaleString()}</b></td>
                     <td className="c-green">{c.asr_pct.toFixed(1)}%</td>
@@ -306,16 +345,18 @@ export function CampaignsPage() {
                     <td>{c.avg_duration_s.toFixed(1)}s</td>
                     <td onClick={(e) => e.stopPropagation()} style={{ whiteSpace: 'nowrap' }}>
                       <div style={{ display: 'flex', gap: 6 }}>
-                        <button className="btn sm" onClick={() => openEdit(c)} title="Edit campaign">
+                        {(c.status === 'running' || c.status === 'paused' || c.status === 'draft') && (
+                          <button
+                            className={`btn sm ${c.status === 'running' ? '' : 'success'}`}
+                            disabled={busy}
+                            onClick={() => toggleCampaignLifecycle(c)}
+                            title={c.status === 'running' ? 'Pause campaign' : 'Start / Resume campaign'}
+                          >
+                            {c.status === 'running' ? <><Pause size={12} /> Pause</> : <><Play size={12} /> {c.status === 'draft' ? 'Start' : 'Resume'}</>}
+                          </button>
+                        )}
+                        <button className="btn sm" onClick={() => openEdit(c)} title="Edit campaign settings">
                           <Edit3 size={12} /> Edit
-                        </button>
-                        <button
-                          className="btn sm"
-                          disabled={busy}
-                          onClick={() => simulateForCampaign(c.campaign_id)}
-                          title="Ingest a test CDR batch linked to this campaign"
-                        >
-                          <Play size={12} /> Test Batch
                         </button>
                       </div>
                     </td>
@@ -363,7 +404,7 @@ export function CampaignsPage() {
               <div className="span-7">
                 <h3>15m Campaign Time-Series (public.call_timeseries_campaign)</h3>
                 {detail.timeseries.length === 0 ? (
-                  <p className="muted">No aggregated buckets yet for this campaign. Click "Test Batch" above to generate linked CDRs.</p>
+                  <p className="muted">No aggregated buckets yet for this campaign. Once calls arrive for Campaign #{detail.campaign.campaign_id}, 15-minute buckets appear automatically.</p>
                 ) : (
                   <EChartBox option={campTsOption} height={270} />
                 )}
@@ -409,7 +450,17 @@ export function CampaignsPage() {
           {detailTab === 'targets' && (
             <div className="grid-12">
               <div className="span-8">
-                <h3>Assigned Customers (campaign_targets × customers × calls)</h3>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8, gap: 8, flexWrap: 'wrap' }}>
+                  <h3 style={{ margin: 0 }}>Assigned Customers (campaign_targets × customers × calls)</h3>
+                  <button
+                    className="btn sm"
+                    disabled={busy}
+                    onClick={() => reconcileTargets(detail.campaign.campaign_id)}
+                    title="Auto-update queued/in_progress targets from actual call outcomes (preserves manually declined targets)"
+                  >
+                    <RefreshCw size={12} /> Sync Status from Calls
+                  </button>
+                </div>
                 <div className="table-wrap" style={{ maxHeight: 340, overflowY: 'auto' }}>
                   <table className="dense-table">
                     <thead>

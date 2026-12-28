@@ -2328,6 +2328,85 @@ class PostgresRuntimeAdapter:
             conn.commit()
         return res
 
+    def reconcile_campaign_targets(self, campaign_id: int | None = None) -> dict[str, Any]:
+        """Reconcile public.campaign_targets.status from actual public.calls outcomes.
+
+        Preserves manually 'declined' targets. Marks customers with ANSWERED or
+        NOT_INTERESTED as 'done', customers with active non-connect business
+        outcomes (or 1-2 SIP retries) as 'in_progress', and customers with >=3
+        pure technical failures as 'failed'.
+        """
+        scope_clause = "WHERE ct.campaign_id = %s" if campaign_id is not None else ""
+        scope_args = [int(campaign_id)] if campaign_id is not None else []
+        with self._connect() as conn:
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                if campaign_id is not None:
+                    cur.execute("SELECT 1 FROM public.campaigns WHERE campaign_id = %s", (int(campaign_id),))
+                    if not cur.fetchone():
+                        raise KeyError(f"campaign_id={campaign_id} not found")
+                cur.execute(
+                    f"""
+                    WITH call_summary AS (
+                        SELECT cl.campaign_id, cl.customer_id,
+                               COUNT(*)::int AS attempts,
+                               BOOL_OR(cr.result_code IN ('ANSWERED', 'NOT_INTERESTED')) AS has_done,
+                               BOOL_OR(cr.result_code IN ('NO_ANSWER', 'BUSY', 'CALLBACK_REQUESTED', 'VOICEMAIL')) AS has_business,
+                               COUNT(*) FILTER (WHERE cr.result_code = ANY(%s))::int AS tech_fails
+                        FROM public.calls cl
+                        JOIN public.call_results cr ON cr.result_id = cl.result_id
+                        WHERE cl.campaign_id IS NOT NULL
+                        GROUP BY cl.campaign_id, cl.customer_id
+                    ),
+                    computed AS (
+                        SELECT ct.campaign_id, ct.customer_id, ct.status AS old_status,
+                               CASE
+                                   WHEN ct.status = 'declined' THEN 'declined'
+                                   WHEN COALESCE(cs.attempts, 0) = 0 THEN 'queued'
+                                   WHEN cs.has_done THEN 'done'
+                                   WHEN cs.has_business THEN 'in_progress'
+                                   WHEN cs.tech_fails >= 3 THEN 'failed'
+                                   ELSE 'in_progress'
+                               END AS new_status
+                        FROM public.campaign_targets ct
+                        LEFT JOIN call_summary cs
+                          ON cs.campaign_id = ct.campaign_id AND cs.customer_id = ct.customer_id
+                        {scope_clause}
+                    )
+                    UPDATE public.campaign_targets ct
+                    SET status = c.new_status
+                    FROM computed c
+                    WHERE ct.campaign_id = c.campaign_id
+                      AND ct.customer_id = c.customer_id
+                      AND ct.status IS DISTINCT FROM c.new_status
+                    RETURNING ct.campaign_id, ct.customer_id, c.old_status, ct.status AS new_status
+                    """,
+                    [list(TECHNICAL_FAILURE_RESULTS), *scope_args],
+                )
+                updated_rows = cur.fetchall()
+
+                cur.execute(
+                    f"""
+                    SELECT status, COUNT(*)::int AS cnt
+                    FROM public.campaign_targets ct
+                    {scope_clause}
+                    GROUP BY status
+                    """,
+                    scope_args,
+                )
+                dist = {str(r["status"]): int(r["cnt"]) for r in cur.fetchall()}
+            conn.commit()
+        return {
+            "campaign_id": int(campaign_id) if campaign_id is not None else None,
+            "updated": len(updated_rows),
+            "distribution": {
+                "done": dist.get("done", 0),
+                "in_progress": dist.get("in_progress", 0),
+                "queued": dist.get("queued", 0),
+                "failed": dist.get("failed", 0),
+                "declined": dist.get("declined", 0),
+            },
+        }
+
     def ingest_and_aggregate(self, records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         """Write through canonical DBWriter (PostgreSQL), rebuild affected buckets, detect, and reconcile."""
         from anomaly_detection_python.db_writer import DBWriter
@@ -2336,6 +2415,10 @@ class PostgresRuntimeAdapter:
         saved = writer.save_calls_batch(validated)
         buckets = sorted({_floor_15m(_parse_iso(r["start_time"])).replace(tzinfo=None) for r in validated})
         writer.sync_timeseries_aggregation(buckets)
+        try:
+            self.reconcile_campaign_targets()
+        except Exception:
+            pass
         detected = self.scan_and_detect_recent_buckets(limit_buckets=max(len(buckets), 10))
         reconcile = self.reconcile_raw_vs_aggregate()
         return {

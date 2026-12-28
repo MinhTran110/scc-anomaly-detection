@@ -216,10 +216,16 @@ def test_da_business_workbench_and_campaigns_crud(tmp_path):
         assert tupd.status_code == 200
         assert tupd.json()["data"]["status"] == "done"
 
-        # Simulate CDR batch linked directly to new campaign
+        # Simulate CDR batch linked directly to new campaign & reconcile target statuses
         sim = client.post("/api/v1/pipeline/simulate", json={"scenario": "normal", "campaign_id": new_cid})
         assert sim.status_code == 200
         assert sim.json()["data"]["inserted"] > 0
+
+        rec = client.post(f"/api/v1/campaigns/{new_cid}/reconcile-targets")
+        assert rec.status_code == 200
+        rdata = rec.json()["data"]
+        assert "distribution" in rdata
+        assert sum(rdata["distribution"].values()) == 3
 
         det = client.get(f"/api/v1/campaigns/{new_cid}")
         assert det.status_code == 200

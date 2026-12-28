@@ -283,6 +283,11 @@ class StreamConsumerWorker:
                 break
 
         if run_detection and self.runtime is not None and (totals["persisted"] > 0 or totals["rebuild_batches"] > 0):
+            try:
+                if hasattr(self.runtime, "reconcile_campaign_targets"):
+                    self.runtime.reconcile_campaign_targets()
+            except Exception as exc:
+                logging.warning("[Worker] Target reconciliation skipped: %s", exc)
             totals["incidents_detected"] = self.runtime.scan_and_detect_recent_buckets(limit_buckets=50)
 
         return totals
