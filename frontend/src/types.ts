@@ -589,6 +589,7 @@ export interface MLDetectorsData {
   }
   governance: {
     active_version: string
+    active_hour_profiles?: Record<string, { mean: number; stddev: number }>
     slot_decisions: SlotDecision[]
     shadow_candidate: null | {
       candidate_id: string
@@ -599,11 +600,41 @@ export interface MLDetectorsData {
         recommendation: string
         untouched_hours_degraded: boolean
         improvement_f1: number
-        current: { f1: number; precision: number; recall: number; false_alarms_per_day: number }
-        candidate: { f1: number; precision: number; recall: number; false_alarms_per_day: number }
+        current: {
+          rows?: number
+          tp?: number
+          fp?: number
+          tn?: number
+          fn?: number
+          f1: number
+          precision: number
+          recall: number
+          false_positive_rate?: number
+          false_alarms_per_day: number
+        }
+        candidate: {
+          rows?: number
+          tp?: number
+          fp?: number
+          tn?: number
+          fn?: number
+          f1: number
+          precision: number
+          recall: number
+          false_positive_rate?: number
+          false_alarms_per_day: number
+        }
       }
     }
-    versions: Array<{ version: string; parent_version: string | null; status: string; adapted_hours: number[]; updated_at: string }>
+    versions: Array<{
+      version: string
+      parent_version: string | null
+      status: string
+      adapted_hours: number[]
+      hour_profiles?: Record<string, { mean: number; stddev: number }>
+      evaluation?: Record<string, unknown> | null
+      updated_at: string
+    }>
     mode: string
   }
 }

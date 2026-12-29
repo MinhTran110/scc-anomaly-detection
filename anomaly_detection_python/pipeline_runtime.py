@@ -1370,6 +1370,8 @@ class PipelineRuntime:
                     "parent_version": r["parent_version"],
                     "status": r["status"],
                     "adapted_hours": json.loads(r["adapted_hours_json"]),
+                    "hour_profiles": json.loads(r["hour_profiles_json"]) if r["hour_profiles_json"] else {},
+                    "evaluation": json.loads(r["evaluation_json"]) if r["evaluation_json"] else None,
                     "updated_at": r["updated_at"],
                 }
                 for r in self._conn.execute("SELECT * FROM baseline_versions ORDER BY created_at DESC").fetchall()

@@ -1767,13 +1767,21 @@ class PostgresRuntimeAdapter:
                 ts_rows = cur.fetchall()
                 cur.execute("SELECT bucket_time, review_label FROM public.runtime_anomalies WHERE review_label IN ('CONFIRMED','FALSE_POSITIVE')")
                 rev_rows = cur.fetchall()
-                cur.execute("SELECT version, parent_version, status, adapted_hours_json, updated_at FROM public.baseline_versions ORDER BY created_at DESC")
+                cur.execute(
+                    "SELECT version, parent_version, status, hour_profiles_json, adapted_hours_json, evaluation_json, updated_at FROM public.baseline_versions ORDER BY created_at DESC"
+                )
                 versions = [
                     {
                         "version": r["version"],
                         "parent_version": r["parent_version"],
                         "status": r["status"],
                         "adapted_hours": r["adapted_hours_json"] if isinstance(r["adapted_hours_json"], list) else json.loads(r["adapted_hours_json"]),
+                        "hour_profiles": r["hour_profiles_json"] if isinstance(r["hour_profiles_json"], dict) else json.loads(r["hour_profiles_json"]),
+                        "evaluation": (
+                            r["evaluation_json"]
+                            if isinstance(r["evaluation_json"], dict) or r["evaluation_json"] is None
+                            else json.loads(r["evaluation_json"])
+                        ),
                         "updated_at": _fmt_utc(r["updated_at"]),
                     }
                     for r in cur.fetchall()
@@ -1882,6 +1890,28 @@ class PostgresRuntimeAdapter:
                 "hour_profiles": {str(h): cand.hour_profiles[str(h)] for h in cand.adapted_hours},
                 "evaluation": eval_res,
             }
+            # Refresh versions list so newly inserted/updated shadow candidate is immediately visible
+            with self._connect() as conn:
+                with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                    cur.execute(
+                        "SELECT version, parent_version, status, hour_profiles_json, adapted_hours_json, evaluation_json, updated_at FROM public.baseline_versions ORDER BY created_at DESC"
+                    )
+                    versions = [
+                        {
+                            "version": r["version"],
+                            "parent_version": r["parent_version"],
+                            "status": r["status"],
+                            "adapted_hours": r["adapted_hours_json"] if isinstance(r["adapted_hours_json"], list) else json.loads(r["adapted_hours_json"]),
+                            "hour_profiles": r["hour_profiles_json"] if isinstance(r["hour_profiles_json"], dict) else json.loads(r["hour_profiles_json"]),
+                            "evaluation": (
+                                r["evaluation_json"]
+                                if isinstance(r["evaluation_json"], dict) or r["evaluation_json"] is None
+                                else json.loads(r["evaluation_json"])
+                            ),
+                            "updated_at": _fmt_utc(r["updated_at"]),
+                        }
+                        for r in cur.fetchall()
+                    ]
 
         # Mirror ADWIN time-slot checkpoints into canonical 010 table (adwin_signal_checkpoint)
         if slot_summary:
