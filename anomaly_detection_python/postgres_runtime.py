@@ -1317,6 +1317,7 @@ class PostgresRuntimeAdapter:
                     (start_dt, end_dt),
                 )
                 cdr_count = int(cur.fetchone()["cnt"])
+                window_summary = self._window_forensic_summary_pg(cur, start_dt, end_dt)
 
         timeline = [
             {
@@ -1354,10 +1355,287 @@ class PostgresRuntimeAdapter:
             **ep,
             "bucket_end": ep["end_time"],
             "related_cdr_count": cdr_count,
+            "window_summary": window_summary,
             "member_anomalies": member_anomalies,
             "reviews": reviews,
             "timeline": timeline,
         }
+
+    def _window_forensic_summary_pg(self, cur, start_dt: datetime, end_dt: datetime) -> dict[str, Any]:
+        tech_list = list(TECHNICAL_FAILURE_RESULTS)
+        conn_list = list(CONNECTED_RESULTS)
+        biz_list = list(BUSINESS_FAILURE_RESULTS)
+        cur.execute(
+            """
+            SELECT
+                COUNT(*)::int AS calls_total,
+                COUNT(*) FILTER (WHERE result_code = 'ANSWERED')::int AS calls_answered,
+                COUNT(*) FILTER (WHERE result_code = ANY(%s))::int AS calls_connected,
+                COUNT(*) FILTER (WHERE result_code = ANY(%s))::int AS technical_failures,
+                COUNT(*) FILTER (WHERE result_code = ANY(%s))::int AS business_failures,
+                COALESCE(ROUND(AVG(duration)::numeric, 2), 0) AS avg_duration_s,
+                COUNT(DISTINCT employee_id)::int AS active_agents
+            FROM public.calls_stream
+            WHERE start_time >= %s AND start_time < %s
+            """,
+            (conn_list, tech_list, biz_list, start_dt, end_dt),
+        )
+        s = cur.fetchone() or {}
+        total = int(s.get("calls_total") or 0)
+        answered = int(s.get("calls_answered") or 0)
+        connected = int(s.get("calls_connected") or 0)
+        tech_fail = int(s.get("technical_failures") or 0)
+        biz_fail = int(s.get("business_failures") or 0)
+
+        cur.execute(
+            """
+            SELECT
+                COALESCE(carrier, 'UNKNOWN') AS carrier,
+                COUNT(*)::int AS calls_total,
+                COUNT(*) FILTER (WHERE result_code = 'ANSWERED')::int AS calls_answered,
+                COUNT(*) FILTER (WHERE result_code = ANY(%s))::int AS technical_failures
+            FROM public.calls_stream
+            WHERE start_time >= %s AND start_time < %s
+            GROUP BY 1
+            ORDER BY calls_total DESC
+            """,
+            (tech_list, start_dt, end_dt),
+        )
+        carriers = []
+        for r in cur.fetchall():
+            ct = int(r["calls_total"] or 0)
+            ca = int(r["calls_answered"] or 0)
+            cf = int(r["technical_failures"] or 0)
+            carriers.append({
+                "carrier": str(r["carrier"]),
+                "calls_total": ct,
+                "calls_answered": ca,
+                "technical_failures": cf,
+                "asr_pct": round(100.0 * ca / ct, 1) if ct else 0.0,
+                "failure_rate_pct": round(100.0 * cf / ct, 2) if ct else 0.0,
+            })
+
+        cur.execute(
+            """
+            SELECT
+                result_code AS error_code,
+                COALESCE(carrier, 'UNKNOWN') AS carrier,
+                COUNT(*)::int AS count
+            FROM public.calls_stream
+            WHERE start_time >= %s AND start_time < %s
+              AND result_code = ANY(%s)
+            GROUP BY 1, 2
+            ORDER BY count DESC
+            LIMIT 10
+            """,
+            (start_dt, end_dt, tech_list),
+        )
+        sip_errors = [
+            {"error_code": str(r["error_code"]), "carrier": str(r["carrier"]), "count": int(r["count"])}
+            for r in cur.fetchall()
+        ]
+
+        cur.execute(
+            """
+            SELECT
+                cs.campaign_id,
+                COALESCE(c.campaign_name, CONCAT('Campaign #', cs.campaign_id)) AS campaign_name,
+                COUNT(*)::int AS calls_total,
+                COUNT(*) FILTER (WHERE cs.result_code = 'ANSWERED')::int AS calls_answered,
+                COUNT(*) FILTER (WHERE cs.result_code = ANY(%s))::int AS technical_failures
+            FROM public.calls_stream cs
+            LEFT JOIN public.campaigns c ON c.campaign_id = cs.campaign_id
+            WHERE cs.start_time >= %s AND cs.start_time < %s
+              AND cs.campaign_id IS NOT NULL
+            GROUP BY 1, 2
+            ORDER BY calls_total DESC
+            LIMIT 5
+            """,
+            (tech_list, start_dt, end_dt),
+        )
+        campaigns = []
+        for r in cur.fetchall():
+            ct = int(r["calls_total"] or 0)
+            ca = int(r["calls_answered"] or 0)
+            campaigns.append({
+                "campaign_id": int(r["campaign_id"]),
+                "campaign_name": str(r["campaign_name"]),
+                "calls_total": ct,
+                "technical_failures": int(r["technical_failures"] or 0),
+                "asr_pct": round(100.0 * ca / ct, 1) if ct else 0.0,
+            })
+
+        cur.execute(
+            """
+            SELECT candidate_id, entity_type, entity_id, metric, error_signature, state, first_detected_at, last_observed_at
+            FROM public.detection_shadow_alerts
+            WHERE first_detected_at < %s AND last_observed_at >= %s
+            ORDER BY first_detected_at DESC
+            LIMIT 15
+            """,
+            (end_dt + timedelta(minutes=5), start_dt - timedelta(minutes=5)),
+        )
+        shadow_signals = [_clean_row(r) for r in cur.fetchall()]
+
+        return {
+            "window_start": _fmt_utc(start_dt),
+            "window_end": _fmt_utc(end_dt),
+            "calls_total": total,
+            "calls_answered": answered,
+            "calls_connected": connected,
+            "technical_failures": tech_fail,
+            "business_failures": biz_fail,
+            "asr_pct": round(100.0 * answered / total, 2) if total else 0.0,
+            "connection_rate_pct": round(100.0 * connected / total, 2) if total else 0.0,
+            "failure_rate_pct": round(100.0 * tech_fail / total, 2) if total else 0.0,
+            "avg_duration_s": round(float(s.get("avg_duration_s") or 0.0), 2),
+            "active_agents": int(s.get("active_agents") or 0),
+            "carriers": carriers,
+            "sip_errors": sip_errors,
+            "campaigns": campaigns,
+            "shadow_signals": shadow_signals,
+        }
+
+    def anomaly_window_context(self, incident_id: int) -> dict[str, Any]:
+        """Exact 15-minute bucket forensic summary and single-bucket review state."""
+        with self._connect() as conn:
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute("SELECT * FROM public.runtime_anomalies WHERE incident_id = %s", (int(incident_id),))
+                row = cur.fetchone()
+                if not row:
+                    raise KeyError(f"Anomaly {incident_id} not found")
+                item = _clean_row(row)
+                b_start = row["bucket_time"]
+                if b_start.tzinfo is not None:
+                    b_start = b_start.astimezone(timezone.utc).replace(tzinfo=None)
+                b_end = b_start + timedelta(minutes=15)
+                det = str(item["detector_name"])
+                item["classification"] = (
+                    "UNCERTAIN"
+                    if item["review_label"] == "INCONCLUSIVE"
+                    else ("OFFICIAL_BASELINE" if det.startswith("P1_4_") else "SHADOW_ML")
+                )
+                item["bucket_end"] = _fmt_utc(b_end)
+                item["evidence"] = {
+                    "bucket_time": item["bucket_time"],
+                    "bucket_end": item["bucket_end"],
+                    "calls_total": item["calls_total"],
+                    "calls_failed": item["calls_failed"],
+                    "error_rate_pct": round(float(item["error_rate"]) * 100.0, 2),
+                    "avg_duration_s": item["avg_duration"],
+                    "anomaly_score": item["anomaly_score"],
+                }
+                window_summary = self._window_forensic_summary_pg(cur, b_start, b_end)
+                cur.execute(
+                    "SELECT * FROM public.runtime_anomaly_reviews WHERE incident_id = %s ORDER BY submitted_at DESC LIMIT 10",
+                    (int(incident_id),),
+                )
+                reviews = [_clean_row(r) for r in cur.fetchall()]
+
+        episodes, by_id = self._all_episodes_pg()
+        ep = next((e for e in episodes if int(incident_id) in e["member_incident_ids"]), None)
+        parent_episode = None
+        if ep:
+            mids = ep["member_incident_ids"]
+            reviewed_buckets = sum(
+                1 for mid in mids if str(by_id.get(mid, {}).get("review_label", "UNREVIEWED")) in {"CONFIRMED", "FALSE_POSITIVE"}
+            )
+            parent_episode = {
+                "incident_id": ep["incident_id"],
+                "episode_key": ep["episode_key"],
+                "lifecycle_status": ep["lifecycle_status"],
+                "affected_buckets": ep["affected_buckets"],
+                "duration_minutes": ep["duration_minutes"],
+                "reviewed_buckets": reviewed_buckets,
+                "member_incident_ids": mids,
+            }
+        return {
+            **item,
+            "window_summary": window_summary,
+            "reviews": reviews,
+            "parent_episode": parent_episode,
+        }
+
+    def submit_anomaly_review(
+        self,
+        incident_id: int,
+        *,
+        review_label: str,
+        reviewer: str = "noc_operator",
+        rationale: str = "",
+    ) -> dict[str, Any]:
+        """Review ONLY this single 15m anomaly bucket; sync parent episode lifecycle logically."""
+        if review_label not in {"CONFIRMED", "FALSE_POSITIVE", "INCONCLUSIVE"}:
+            raise ValueError(f"Unsupported review_label={review_label}")
+        episodes, by_id = self._all_episodes_pg()
+        if int(incident_id) not in by_id:
+            raise KeyError(f"Anomaly {incident_id} not found")
+        ep = next((e for e in episodes if int(incident_id) in e["member_incident_ids"]), None)
+
+        with self._connect() as conn:
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute(
+                    "INSERT INTO public.runtime_anomaly_reviews (incident_id, review_label, reviewer, rationale) VALUES (%s, %s, %s, %s)",
+                    (int(incident_id), review_label, reviewer, rationale),
+                )
+                cur.execute(
+                    "UPDATE public.runtime_anomalies SET review_label = %s, updated_at = now() WHERE incident_id = %s RETURNING *",
+                    (review_label, int(incident_id)),
+                )
+                urow = _clean_row(cur.fetchone())
+
+                # Mirror into canonical 007 tables for this exact bucket
+                inc_key = str(urow.get("incident_key") or "")[:150]
+                if inc_key:
+                    cur.execute(
+                        "UPDATE public.detection_incidents SET review_label = %s, updated_at = now() WHERE incident_key = %s RETURNING incident_id",
+                        (review_label, inc_key),
+                    )
+                    det_row = cur.fetchone()
+                    if det_row:
+                        idem_key = f"rev|{det_row['incident_id']}|{review_label}|{reviewer}|{int(time.time() * 1000)}"[:200]
+                        cur.execute(
+                            """
+                            INSERT INTO public.detection_reviews
+                                (incident_id, candidate_id, review_label, reviewer_reference, rationale, idempotency_key)
+                            VALUES (%s, %s, %s, %s, %s, %s)
+                            ON CONFLICT (idempotency_key) DO NOTHING
+                            """,
+                            (
+                                det_row["incident_id"],
+                                str(urow.get("detector_name") or "")[:200],
+                                review_label,
+                                reviewer[:150],
+                                rationale,
+                                idem_key,
+                            ),
+                        )
+
+                # Sync parent Episode lifecycle: RESOLVED only if ALL member buckets are finalized
+                if ep:
+                    cur.execute(
+                        "SELECT review_label FROM public.runtime_anomalies WHERE incident_id = ANY(%s)",
+                        (ep["member_incident_ids"],),
+                    )
+                    labels = [str(r["review_label"]) for r in cur.fetchall()]
+                    all_final = bool(labels) and all(lbl in {"CONFIRMED", "FALSE_POSITIVE"} for lbl in labels)
+                    next_life = "RESOLVED" if all_final else "ACKNOWLEDGED"
+                    cur.execute(
+                        """
+                        INSERT INTO public.incident_episode_state
+                            (episode_key, lifecycle_status, assigned_to, acknowledged_at, resolved_at, updated_at)
+                        VALUES (%s, %s, %s, now(), CASE WHEN %s = 'RESOLVED' THEN now() ELSE NULL END, now())
+                        ON CONFLICT (episode_key) DO UPDATE SET
+                            lifecycle_status = EXCLUDED.lifecycle_status,
+                            assigned_to = COALESCE(EXCLUDED.assigned_to, incident_episode_state.assigned_to),
+                            acknowledged_at = COALESCE(incident_episode_state.acknowledged_at, now()),
+                            resolved_at = CASE WHEN EXCLUDED.lifecycle_status = 'RESOLVED' THEN now() ELSE NULL END,
+                            updated_at = now()
+                        """,
+                        (ep["episode_key"], next_life, reviewer[:100], next_life),
+                    )
+            conn.commit()
+        return self.anomaly_window_context(int(incident_id))
 
     def update_incident_lifecycle(
         self,

@@ -1,9 +1,9 @@
 import React, { useEffect, useState } from 'react'
-import { FileSearch, RefreshCw, Sparkles, Zap } from 'lucide-react'
-import { apiFetch, buildFilterParams, formatTimestamp } from '../api'
+import { CheckCircle2, FileSearch, RefreshCw, ShieldAlert, Sparkles, XCircle, Zap } from 'lucide-react'
+import { apiFetch, buildFilterParams, formatShortTime, formatTimestamp } from '../api'
 import { DetailDrawer } from '../components/DetailDrawer'
 import { useFilters } from '../context/FilterContext'
-import type { AnomalyRow, EarlyShadowOverviewData } from '../types'
+import type { AnomalyRow, AnomalyWindowContextData, EarlyShadowOverviewData } from '../types'
 
 const SHADOW_LABELS: Record<string, string> = {
   EARLY_1M_SHADOW: 'Fast SIP Burst (1m)',
@@ -20,6 +20,11 @@ export function AnomaliesPage() {
   const [classTab, setClassTab] = useState<'All' | 'OFFICIAL_BASELINE' | 'UNCERTAIN' | 'EARLY_SHADOW'>('All')
   const [earlyFilter, setEarlyFilter] = useState<string>('All')
   const [selected, setSelected] = useState<AnomalyRow | null>(null)
+  const [contextData, setContextData] = useState<AnomalyWindowContextData | null>(null)
+  const [contextLoading, setContextLoading] = useState(false)
+  const [reviewer, setReviewer] = useState('noc_operator')
+  const [reviewNote, setReviewNote] = useState('')
+  const [reviewBusy, setReviewBusy] = useState(false)
   const [scanBusy, setScanBusy] = useState(false)
 
   useEffect(() => {
@@ -42,6 +47,62 @@ export function AnomaliesPage() {
       active = false
     }
   }, [appliedFilters, refreshTick, classTab])
+
+  useEffect(() => {
+    if (!selected) {
+      setContextData(null)
+      setReviewNote('')
+      return
+    }
+    let active = true
+    setContextLoading(true)
+    apiFetch<AnomalyWindowContextData>(`/api/v1/anomalies/${selected.incident_id}/context`)
+      .then((d) => {
+        if (active) setContextData(d)
+      })
+      .catch(() => {
+        if (active) setContextData(null)
+      })
+      .finally(() => {
+        if (active) setContextLoading(false)
+      })
+    return () => {
+      active = false
+    }
+  }, [selected?.incident_id, refreshTick])
+
+  const submitBucketReview = async (label: 'CONFIRMED' | 'FALSE_POSITIVE' | 'INCONCLUSIVE') => {
+    if (!selected) return
+    setReviewBusy(true)
+    try {
+      const updated = await apiFetch<AnomalyWindowContextData>(`/api/v1/anomalies/${selected.incident_id}/review`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          review_label: label,
+          reviewer: reviewer.trim() || 'noc_operator',
+          rationale: reviewNote.trim() || `Marked ${label} for 15m bucket #${selected.incident_id}`,
+        }),
+      })
+      setContextData(updated)
+      setSelected((prev) => (prev ? { ...prev, review_label: updated.review_label, classification: updated.classification } : null))
+      setRows((prev) =>
+        prev.map((r) =>
+          r.incident_id === updated.incident_id
+            ? { ...r, review_label: updated.review_label, classification: updated.classification }
+            : r
+        )
+      )
+      setReviewNote('')
+      const epInfo = updated.parent_episode
+        ? ` · Episode #${updated.parent_episode.incident_id}: ${updated.parent_episode.reviewed_buckets}/${updated.parent_episode.affected_buckets} (${updated.parent_episode.lifecycle_status})`
+        : ''
+      showToast(`15m Bucket #${updated.incident_id} → ${label}${epInfo}`)
+      triggerRefresh()
+    } finally {
+      setReviewBusy(false)
+    }
+  }
 
   const triggerShadowScan = async () => {
     setScanBusy(true)
@@ -279,15 +340,159 @@ export function AnomaliesPage() {
         {selected && (
           <>
             <div className="kv-list">
-              <div className="kv-row"><span>Detection Window</span><b>{formatTimestamp(selected.bucket_time, prefs.timezone)}</b></div>
-              <div className="kv-row"><span>Classification</span><b>{selected.classification}</b></div>
+              <div className="kv-row">
+                <span>Detection Window (15m)</span>
+                <b>
+                  {formatTimestamp(selected.bucket_time, prefs.timezone)} → {formatShortTime(selected.bucket_end, prefs.timezone)}
+                </b>
+              </div>
+              <div className="kv-row"><span>Classification</span><b>{selected.classification === 'OFFICIAL_BASELINE' ? 'Official Rule (15m)' : selected.classification}</b></div>
               <div className="kv-row"><span>Severity</span><b>{selected.severity}</b></div>
               <div className="kv-row"><span>Scope / Entity</span><b>{selected.entity_type}: {selected.entity_id}</b></div>
               <div className="kv-row"><span>Error / Anomaly Type</span><code>{selected.error_code ?? '—'}</code></div>
               <div className="kv-row"><span>Score</span><code>{selected.anomaly_score ?? '—'}</code></div>
-              <div className="kv-row"><span>Review Status</span><b>{selected.review_label}</b></div>
+              <div className="kv-row">
+                <span>Review Status</span>
+                <span className={`pill ${selected.review_label === 'CONFIRMED' ? 'red' : selected.review_label === 'FALSE_POSITIVE' ? 'green' : selected.review_label === 'INCONCLUSIVE' ? 'amber' : 'gray'}`}>
+                  {selected.review_label}
+                </span>
+              </div>
             </div>
             <div className="callout">{selected.top_reason}</div>
+
+            {/* 15-Minute Exact Window Forensic Summary */}
+            <h3 style={{ marginTop: 16 }}>15-Minute Window Summary</h3>
+            {contextLoading && !contextData ? (
+              <div className="muted" style={{ fontSize: 12, padding: '6px 0' }}>Loading exact 15m telemetry…</div>
+            ) : contextData?.window_summary ? (
+              <>
+                <div className="drawer-kpi-row">
+                  <div className="mini-stat">
+                    <span>Calls (15m)</span>
+                    <b>{contextData.window_summary.calls_total.toLocaleString()}</b>
+                  </div>
+                  <div className="mini-stat">
+                    <span>ASR %</span>
+                    <b className="c-green">{contextData.window_summary.asr_pct.toFixed(1)}%</b>
+                  </div>
+                  <div className="mini-stat">
+                    <span>SIP Errors</span>
+                    <b className={contextData.window_summary.technical_failures > 0 ? 'c-red' : ''}>
+                      {contextData.window_summary.technical_failures} ({contextData.window_summary.failure_rate_pct.toFixed(2)}%)
+                    </b>
+                  </div>
+                  <div className="mini-stat">
+                    <span>Avg Dur / Agents</span>
+                    <b>{contextData.window_summary.avg_duration_s}s · {contextData.window_summary.active_agents}</b>
+                  </div>
+                </div>
+
+                <div className="kv-list" style={{ marginTop: 10 }}>
+                  <div className="kv-row">
+                    <span>Carriers (15m)</span>
+                    <span style={{ display: 'flex', gap: 6, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+                      {contextData.window_summary.carriers.length === 0 ? (
+                        <span className="muted">No CDRs</span>
+                      ) : (
+                        contextData.window_summary.carriers.map((c) => (
+                          <span key={c.carrier} className={`pill ${c.failure_rate_pct >= 5 ? 'red' : 'gray'}`}>
+                            {c.carrier}: {c.calls_total} ({c.failure_rate_pct}% err)
+                          </span>
+                        ))
+                      )}
+                    </span>
+                  </div>
+                  <div className="kv-row">
+                    <span>SIP Errors (15m)</span>
+                    <span style={{ display: 'flex', gap: 6, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+                      {contextData.window_summary.sip_errors.length === 0 ? (
+                        <span className="muted">None</span>
+                      ) : (
+                        contextData.window_summary.sip_errors.slice(0, 4).map((e, idx) => (
+                          <code key={`${e.error_code}-${e.carrier}-${idx}`} className="pill red">
+                            {e.error_code}@{e.carrier}: {e.count}
+                          </code>
+                        ))
+                      )}
+                    </span>
+                  </div>
+                  <div className="kv-row">
+                    <span>Campaigns (15m)</span>
+                    <span style={{ display: 'flex', gap: 6, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+                      {contextData.window_summary.campaigns.length === 0 ? (
+                        <span className="muted">No linked campaign</span>
+                      ) : (
+                        contextData.window_summary.campaigns.slice(0, 3).map((c) => (
+                          <span key={c.campaign_id} className="pill blue" title={c.campaign_name}>
+                            #{c.campaign_id}: {c.calls_total} calls (ASR {c.asr_pct}%)
+                          </span>
+                        ))
+                      )}
+                    </span>
+                  </div>
+                  <div className="kv-row">
+                    <span>Shadow Signals (15m)</span>
+                    <span style={{ display: 'flex', gap: 6, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+                      {contextData.window_summary.shadow_signals.length === 0 ? (
+                        <span className="muted">None overlapping</span>
+                      ) : (
+                        contextData.window_summary.shadow_signals.slice(0, 4).map((s, idx) => (
+                          <span key={`${s.candidate_id}-${idx}`} className="pill purple" title={`${s.candidate_id}: ${s.error_signature}`}>
+                            {SHADOW_LABELS[s.candidate_id] ?? s.candidate_id} ({s.entity_id})
+                          </span>
+                        ))
+                      )}
+                    </span>
+                  </div>
+                </div>
+              </>
+            ) : (
+              <div className="muted" style={{ fontSize: 12 }}>15m window summary unavailable.</div>
+            )}
+
+            {/* Direct Single-Bucket Ground-Truth Review Bar */}
+            <h3 style={{ marginTop: 16 }}>Quick Ground-Truth Review (This 15m Bucket)</h3>
+            <p className="muted" style={{ fontSize: 11.5, margin: '4px 0 8px' }}>
+              {contextData?.parent_episode && contextData.parent_episode.affected_buckets > 1
+                ? `Chỉ gắn nhãn riêng khung 15p #${selected.incident_id}. Incident cha #${contextData.parent_episode.incident_id} (${contextData.parent_episode.reviewed_buckets}/${contextData.parent_episode.affected_buckets} khung đã duyệt · ${contextData.parent_episode.lifecycle_status}) chỉ tự chuyển RESOLVED khi duyệt đủ tất cả khung.`
+                : `Gắn nhãn khung 15p #${selected.incident_id} vào Ground Truth (đồng bộ trực tiếp sang 07. Incidents & 08. ML & Drift).`}
+            </p>
+            <div className="review-form">
+              <div style={{ display: 'flex', gap: 8 }}>
+                <input
+                  type="text"
+                  value={reviewer}
+                  onChange={(e) => setReviewer(e.target.value)}
+                  placeholder="Reviewer"
+                  style={{ maxWidth: 150 }}
+                />
+                <input
+                  type="text"
+                  value={reviewNote}
+                  onChange={(e) => setReviewNote(e.target.value)}
+                  placeholder="Ghi chú ngắn (vd: Burst chiến dịch theo kế hoạch / Lỗi SIP trunk)..."
+                  style={{ flex: 1 }}
+                />
+              </div>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                <button className="btn danger sm" disabled={reviewBusy} onClick={() => void submitBucketReview('CONFIRMED')}>
+                  <ShieldAlert size={13} /> Confirm Real Anomaly
+                </button>
+                <button className="btn success sm" disabled={reviewBusy} onClick={() => void submitBucketReview('FALSE_POSITIVE')}>
+                  <XCircle size={13} /> False Positive
+                </button>
+                <button className="btn sm" disabled={reviewBusy} onClick={() => void submitBucketReview('INCONCLUSIVE')}>
+                  <CheckCircle2 size={13} /> Inconclusive
+                </button>
+              </div>
+            </div>
+
+            {contextData && contextData.reviews.length > 0 && (
+              <div style={{ marginTop: 8, fontSize: 11.5 }} className="muted">
+                Latest review: <b>{contextData.reviews[0].review_label}</b> by {contextData.reviews[0].reviewer} ({formatShortTime(contextData.reviews[0].submitted_at, prefs.timezone)}) — {contextData.reviews[0].rationale || 'no note'}
+              </div>
+            )}
+
             <h3 style={{ marginTop: 16 }}>Raw Evidence Snapshot (JSON)</h3>
             <pre className="json-viewer">{JSON.stringify(selected.evidence, null, 2)}</pre>
             <div style={{ marginTop: 16, display: 'flex', gap: 8, flexWrap: 'wrap' }}>

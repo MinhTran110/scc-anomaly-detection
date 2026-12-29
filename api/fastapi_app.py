@@ -430,6 +430,34 @@ def trigger_early_shadow_run(_auth=Depends(require_role("NOC_OPERATOR", "ML_ADMI
     return envelope(get_runtime().run_early_and_shadow_detection(), source="early_shadow_1m_5m_15m")
 
 
+@app.get("/api/v1/anomalies/{incident_id}/context")
+def anomaly_window_context(incident_id: int):
+    try:
+        return envelope(get_runtime().anomaly_window_context(incident_id), source="anomaly_15m_context")
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.post("/api/v1/anomalies/{incident_id}/review")
+def review_single_anomaly(
+    incident_id: int,
+    body: ReviewRequest,
+    _auth=Depends(require_role("NOC_OPERATOR")),
+):
+    try:
+        updated = get_runtime().submit_anomaly_review(
+            incident_id,
+            review_label=body.review_label,
+            reviewer=body.reviewer,
+            rationale=body.rationale,
+        )
+        return envelope(updated, source="runtime_anomaly_reviews")
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @app.get("/api/v1/logs")
 def query_logs(
     range: RangeParam = Query(default="24h"),

@@ -1985,10 +1985,173 @@ class PipelineRuntime:
             **ep,
             "bucket_end": ep["end_time"],
             "related_cdr_count": cdr_count,
+            "window_summary": self._window_forensic_summary_sqlite(ep["start_time"], ep["end_time"]),
             "member_anomalies": member_anomalies,
             "reviews": reviews,
             "timeline": timeline,
         }
+
+    def _window_forensic_summary_sqlite(self, start_iso: str, end_iso: str) -> dict[str, Any]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT carrier, result_code, duration, employee_id, campaign_id FROM calls_stream WHERE start_time >= ? AND start_time < ?",
+                (start_iso, end_iso),
+            ).fetchall()
+        total = len(rows)
+        answered = sum(1 for r in rows if r["result_code"] == "ANSWERED")
+        connected = sum(1 for r in rows if r["result_code"] in CONNECTED_RESULTS)
+        tech_fail = sum(1 for r in rows if r["result_code"] in TECHNICAL_FAILURE_RESULTS)
+        biz_fail = sum(1 for r in rows if r["result_code"] in BUSINESS_FAILURE_RESULTS)
+        avg_dur = round(sum(float(r["duration"] or 0) for r in rows) / total, 2) if total else 0.0
+        agents = len({r["employee_id"] for r in rows if r["employee_id"] is not None})
+        c_stats: dict[str, list[int]] = defaultdict(lambda: [0, 0, 0])
+        err_counts: Counter[tuple[str, str]] = Counter()
+        for r in rows:
+            c = str(r["carrier"] or "UNKNOWN")
+            c_stats[c][0] += 1
+            if r["result_code"] == "ANSWERED":
+                c_stats[c][1] += 1
+            if r["result_code"] in TECHNICAL_FAILURE_RESULTS:
+                c_stats[c][2] += 1
+                err_counts[(str(r["result_code"]), c)] += 1
+        carriers = [
+            {
+                "carrier": c,
+                "calls_total": v[0],
+                "calls_answered": v[1],
+                "technical_failures": v[2],
+                "asr_pct": round(100.0 * v[1] / v[0], 1) if v[0] else 0.0,
+                "failure_rate_pct": round(100.0 * v[2] / v[0], 2) if v[0] else 0.0,
+            }
+            for c, v in sorted(c_stats.items(), key=lambda kv: kv[1][0], reverse=True)
+        ]
+        sip_errors = [
+            {"error_code": ec, "carrier": c, "count": cnt}
+            for (ec, c), cnt in err_counts.most_common(10)
+        ]
+        return {
+            "window_start": start_iso,
+            "window_end": end_iso,
+            "calls_total": total,
+            "calls_answered": answered,
+            "calls_connected": connected,
+            "technical_failures": tech_fail,
+            "business_failures": biz_fail,
+            "asr_pct": round(100.0 * answered / total, 2) if total else 0.0,
+            "connection_rate_pct": round(100.0 * connected / total, 2) if total else 0.0,
+            "failure_rate_pct": round(100.0 * tech_fail / total, 2) if total else 0.0,
+            "avg_duration_s": avg_dur,
+            "active_agents": agents,
+            "carriers": carriers,
+            "sip_errors": sip_errors,
+            "campaigns": [],
+            "shadow_signals": [],
+        }
+
+    def anomaly_window_context(self, incident_id: int) -> dict[str, Any]:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM detection_incidents WHERE incident_id = ?", (int(incident_id),)).fetchone()
+            if not row:
+                raise KeyError(f"Anomaly {incident_id} not found")
+            item = dict(row)
+            reviews = [
+                dict(r)
+                for r in self._conn.execute(
+                    "SELECT * FROM detection_reviews WHERE incident_id = ? ORDER BY submitted_at DESC LIMIT 10",
+                    (int(incident_id),),
+                ).fetchall()
+            ]
+        b_end = _fmt_utc(_parse_iso(item["bucket_time"]) + timedelta(minutes=15))
+        det = str(item["detector_name"])
+        item["classification"] = (
+            "UNCERTAIN"
+            if item["review_label"] == "INCONCLUSIVE"
+            else ("OFFICIAL_BASELINE" if det.startswith("P1_4_") else "SHADOW_ML")
+        )
+        item["bucket_end"] = b_end
+        item["evidence"] = {
+            "bucket_time": item["bucket_time"],
+            "bucket_end": b_end,
+            "calls_total": item["calls_total"],
+            "calls_failed": item["calls_failed"],
+            "error_rate_pct": round(float(item["error_rate"]) * 100.0, 2),
+            "avg_duration_s": item["avg_duration"],
+            "anomaly_score": item["anomaly_score"],
+        }
+        episodes, by_id = self._all_episodes_sqlite()
+        ep = next((e for e in episodes if int(incident_id) in e["member_incident_ids"]), None)
+        parent_episode = None
+        if ep:
+            mids = ep["member_incident_ids"]
+            reviewed_buckets = sum(
+                1 for mid in mids if str(by_id.get(mid, {}).get("review_label", "UNREVIEWED")) in {"CONFIRMED", "FALSE_POSITIVE"}
+            )
+            parent_episode = {
+                "incident_id": ep["incident_id"],
+                "episode_key": ep["episode_key"],
+                "lifecycle_status": ep["lifecycle_status"],
+                "affected_buckets": ep["affected_buckets"],
+                "duration_minutes": ep["duration_minutes"],
+                "reviewed_buckets": reviewed_buckets,
+                "member_incident_ids": mids,
+            }
+        return {
+            **item,
+            "window_summary": self._window_forensic_summary_sqlite(item["bucket_time"], b_end),
+            "reviews": reviews,
+            "parent_episode": parent_episode,
+        }
+
+    def submit_anomaly_review(
+        self,
+        incident_id: int,
+        *,
+        review_label: str,
+        reviewer: str = "noc_operator",
+        rationale: str = "",
+    ) -> dict[str, Any]:
+        if review_label not in {"CONFIRMED", "FALSE_POSITIVE", "INCONCLUSIVE"}:
+            raise ValueError(f"Unsupported review_label={review_label}")
+        episodes, by_id = self._all_episodes_sqlite()
+        if int(incident_id) not in by_id:
+            raise KeyError(f"Anomaly {incident_id} not found")
+        ep = next((e for e in episodes if int(incident_id) in e["member_incident_ids"]), None)
+        now_iso = _fmt_utc(datetime.now(timezone.utc))
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO detection_reviews (incident_id, review_label, reviewer, rationale, submitted_at) VALUES (?, ?, ?, ?, ?)",
+                (int(incident_id), review_label, reviewer, rationale, now_iso),
+            )
+            self._conn.execute(
+                "UPDATE detection_incidents SET review_label = ?, updated_at = ? WHERE incident_id = ?",
+                (review_label, now_iso, int(incident_id)),
+            )
+            if ep:
+                qmarks = ",".join("?" for _ in ep["member_incident_ids"])
+                labels = [
+                    str(r[0])
+                    for r in self._conn.execute(
+                        f"SELECT review_label FROM detection_incidents WHERE incident_id IN ({qmarks})",
+                        ep["member_incident_ids"],
+                    ).fetchall()
+                ]
+                all_final = bool(labels) and all(lbl in {"CONFIRMED", "FALSE_POSITIVE"} for lbl in labels)
+                next_life = "RESOLVED" if all_final else "ACKNOWLEDGED"
+                self._conn.execute(
+                    """
+                    INSERT INTO incident_episode_state (episode_key, lifecycle_status, assigned_to, acknowledged_at, resolved_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(episode_key) DO UPDATE SET
+                        lifecycle_status=excluded.lifecycle_status,
+                        assigned_to=COALESCE(excluded.assigned_to, incident_episode_state.assigned_to),
+                        acknowledged_at=COALESCE(incident_episode_state.acknowledged_at, excluded.acknowledged_at),
+                        resolved_at=CASE WHEN excluded.lifecycle_status='RESOLVED' THEN excluded.resolved_at ELSE NULL END,
+                        updated_at=excluded.updated_at
+                    """,
+                    (ep["episode_key"], next_life, reviewer, now_iso, now_iso if next_life == "RESOLVED" else None, now_iso),
+                )
+            self._conn.commit()
+        return self.anomaly_window_context(int(incident_id))
 
     def run_early_and_shadow_detection(self, *, limit_cdrs: int = 5000, limit_buckets: int = 200) -> dict[str, Any]:
         from anomaly_detection_python.early_detection_shadow import evaluate_early_windows, evaluate_live_ad2_and_hst

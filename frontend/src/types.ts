@@ -169,9 +169,72 @@ export interface AnomalyRow {
   }
 }
 
+export interface WindowForensicSummary {
+  window_start: string
+  window_end: string
+  calls_total: number
+  calls_answered: number
+  calls_connected: number
+  technical_failures: number
+  business_failures: number
+  asr_pct: number
+  connection_rate_pct: number
+  failure_rate_pct: number
+  avg_duration_s: number
+  active_agents: number
+  carriers: Array<{
+    carrier: string
+    calls_total: number
+    calls_answered: number
+    technical_failures: number
+    asr_pct: number
+    failure_rate_pct: number
+  }>
+  sip_errors: Array<{ error_code: string; carrier: string; count: number }>
+  campaigns: Array<{
+    campaign_id: number
+    campaign_name: string
+    calls_total: number
+    technical_failures: number
+    asr_pct: number
+  }>
+  shadow_signals: Array<{
+    candidate_id: string
+    entity_type: string
+    entity_id: string
+    metric: string
+    error_signature: string
+    state: string
+    first_detected_at: string
+    last_observed_at: string
+  }>
+}
+
+export interface AnomalyWindowContextData extends AnomalyRow {
+  window_summary: WindowForensicSummary
+  reviews: Array<{
+    review_id: number
+    incident_id: number
+    review_label: string
+    reviewer: string
+    rationale: string
+    submitted_at: string
+  }>
+  parent_episode: {
+    incident_id: number
+    episode_key: string
+    lifecycle_status: string
+    affected_buckets: number
+    duration_minutes: number
+    reviewed_buckets: number
+    member_incident_ids: number[]
+  } | null
+}
+
 export interface IncidentDetailData extends AnomalyRow {
   bucket_end: string
   related_cdr_count: number
+  window_summary?: WindowForensicSummary
   member_anomalies?: AnomalyRow[]
   reviews: Array<{
     review_id: number
