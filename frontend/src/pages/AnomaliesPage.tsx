@@ -13,6 +13,13 @@ const SHADOW_LABELS: Record<string, string> = {
   HST_RUNTIME_SHADOW: 'AI Pattern (HST)',
 }
 
+const REVIEW_LABELS: Record<string, string> = {
+  CONFIRMED: 'Confirmed',
+  FALSE_POSITIVE: 'Not an Issue',
+  INCONCLUSIVE: 'Needs Check',
+  UNREVIEWED: 'Unreviewed',
+}
+
 export function AnomaliesPage() {
   const { appliedFilters, refreshTick, triggerRefresh, drillToLogs, prefs, showToast, askAI } = useFilters()
   const [rows, setRows] = useState<AnomalyRow[]>([])
@@ -303,8 +310,11 @@ export function AnomaliesPage() {
                       <td><b>{a.entity_id}</b> <span className="muted">({a.entity_type})</span></td>
                       <td><code>{a.error_code ?? '—'}</code></td>
                       <td>
-                        <span className={`pill ${a.review_label === 'CONFIRMED' ? 'red' : a.review_label === 'FALSE_POSITIVE' ? 'green' : 'gray'}`}>
-                          {a.review_label}
+                        <span
+                          className={`pill ${a.review_label === 'CONFIRMED' ? 'red' : a.review_label === 'FALSE_POSITIVE' ? 'green' : a.review_label === 'INCONCLUSIVE' ? 'amber' : 'gray'}`}
+                          title={a.review_label}
+                        >
+                          {REVIEW_LABELS[a.review_label] ?? a.review_label}
                         </span>
                       </td>
                       <td className="muted">{a.calls_total} calls · {(a.error_rate * 100).toFixed(1)}% err · {a.avg_duration}s</td>
@@ -353,15 +363,18 @@ export function AnomaliesPage() {
               <div className="kv-row"><span>Score</span><code>{selected.anomaly_score ?? '—'}</code></div>
               <div className="kv-row">
                 <span>Review Status</span>
-                <span className={`pill ${selected.review_label === 'CONFIRMED' ? 'red' : selected.review_label === 'FALSE_POSITIVE' ? 'green' : selected.review_label === 'INCONCLUSIVE' ? 'amber' : 'gray'}`}>
-                  {selected.review_label}
+                <span
+                  className={`pill ${selected.review_label === 'CONFIRMED' ? 'red' : selected.review_label === 'FALSE_POSITIVE' ? 'green' : selected.review_label === 'INCONCLUSIVE' ? 'amber' : 'gray'}`}
+                  title={selected.review_label}
+                >
+                  {REVIEW_LABELS[selected.review_label] ?? selected.review_label}
                 </span>
               </div>
             </div>
             <div className="callout">{selected.top_reason}</div>
 
             {/* 15-Minute Exact Window Forensic Summary */}
-            <h3 style={{ marginTop: 16 }}>15-Minute Window Summary</h3>
+            <h3 style={{ marginTop: 16 }}>15m Summary</h3>
             {contextLoading && !contextData ? (
               <div className="muted" style={{ fontSize: 12, padding: '6px 0' }}>Loading exact 15m telemetry…</div>
             ) : contextData?.window_summary ? (
@@ -450,14 +463,9 @@ export function AnomaliesPage() {
               <div className="muted" style={{ fontSize: 12 }}>15m window summary unavailable.</div>
             )}
 
-            {/* Direct Single-Bucket Ground-Truth Review Bar */}
-            <h3 style={{ marginTop: 16 }}>Quick Ground-Truth Review (This 15m Bucket)</h3>
-            <p className="muted" style={{ fontSize: 11.5, margin: '4px 0 8px' }}>
-              {contextData?.parent_episode && contextData.parent_episode.affected_buckets > 1
-                ? `Chỉ gắn nhãn riêng khung 15p #${selected.incident_id}. Incident cha #${contextData.parent_episode.incident_id} (${contextData.parent_episode.reviewed_buckets}/${contextData.parent_episode.affected_buckets} khung đã duyệt · ${contextData.parent_episode.lifecycle_status}) chỉ tự chuyển RESOLVED khi duyệt đủ tất cả khung.`
-                : `Gắn nhãn khung 15p #${selected.incident_id} vào Ground Truth (đồng bộ trực tiếp sang 07. Incidents & 08. ML & Drift).`}
-            </p>
-            <div className="review-form">
+            {/* Direct Single-Bucket Review Bar */}
+            <h3 style={{ marginTop: 16 }}>Quick Review</h3>
+            <div className="review-form" style={{ marginTop: 8 }}>
               <div style={{ display: 'flex', gap: 8 }}>
                 <input
                   type="text"
@@ -475,21 +483,36 @@ export function AnomaliesPage() {
                 />
               </div>
               <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                <button className="btn danger sm" disabled={reviewBusy} onClick={() => void submitBucketReview('CONFIRMED')}>
-                  <ShieldAlert size={13} /> Confirm Real Anomaly
+                <button
+                  className="btn danger sm"
+                  disabled={reviewBusy}
+                  title="CONFIRMED · Xác nhận đây là sự cố thật"
+                  onClick={() => void submitBucketReview('CONFIRMED')}
+                >
+                  <ShieldAlert size={13} /> Confirm Issue
                 </button>
-                <button className="btn success sm" disabled={reviewBusy} onClick={() => void submitBucketReview('FALSE_POSITIVE')}>
-                  <XCircle size={13} /> False Positive
+                <button
+                  className="btn success sm"
+                  disabled={reviewBusy}
+                  title="FALSE_POSITIVE · Cảnh báo nhầm, lưu lượng bình thường hoặc chiến dịch chạy theo kế hoạch"
+                  onClick={() => void submitBucketReview('FALSE_POSITIVE')}
+                >
+                  <XCircle size={13} /> Not an Issue
                 </button>
-                <button className="btn sm" disabled={reviewBusy} onClick={() => void submitBucketReview('INCONCLUSIVE')}>
-                  <CheckCircle2 size={13} /> Inconclusive
+                <button
+                  className="btn sm"
+                  disabled={reviewBusy}
+                  title="INCONCLUSIVE · Chưa rõ nguyên nhân, cần kiểm tra thêm"
+                  onClick={() => void submitBucketReview('INCONCLUSIVE')}
+                >
+                  <CheckCircle2 size={13} /> Needs Check
                 </button>
               </div>
             </div>
 
             {contextData && contextData.reviews.length > 0 && (
               <div style={{ marginTop: 8, fontSize: 11.5 }} className="muted">
-                Latest review: <b>{contextData.reviews[0].review_label}</b> by {contextData.reviews[0].reviewer} ({formatShortTime(contextData.reviews[0].submitted_at, prefs.timezone)}) — {contextData.reviews[0].rationale || 'no note'}
+                Latest review: <b>{REVIEW_LABELS[contextData.reviews[0].review_label] ?? contextData.reviews[0].review_label}</b> by {contextData.reviews[0].reviewer} ({formatShortTime(contextData.reviews[0].submitted_at, prefs.timezone)}) — {contextData.reviews[0].rationale || 'no note'}
               </div>
             )}
 
