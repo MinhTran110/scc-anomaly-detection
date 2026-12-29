@@ -212,6 +212,7 @@ services:
       KNOWLEDGE_NEO4J_PASSWORD: "${NEO4J_PASSWORD:-scc_neo4j_pass}"
       KNOWLEDGE_NEO4J_DATABASE: "${NEO4J_DATABASE:-neo4j}"
       KNOWLEDGE_INGEST_DIRS: "/workspace/docs,/workspace/scc-docs"
+      KNOWLEDGE_AUTO_SYNC_SECONDS: "${KNOWLEDGE_AUTO_SYNC_SECONDS:-180}"
       OPENROUTER_API_KEY: "${OPENROUTER_API_KEY:-}"
       OPENROUTER_MODEL: "${OPENROUTER_MODEL:-openrouter/free}"
       OPENROUTER_API_BASE: "${OPENROUTER_API_BASE:-https://openrouter.ai/api/v1}"

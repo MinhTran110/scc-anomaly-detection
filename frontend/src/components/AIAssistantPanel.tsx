@@ -14,6 +14,7 @@ import {
   Maximize2,
   Minimize2,
   Network,
+  RefreshCw,
   RotateCcw,
   Send,
   Sparkles,
@@ -194,10 +195,23 @@ function EvidenceDrawer({ meta }: { meta: ChatResponseMeta }) {
   )
 }
 
+interface KnowledgeStatus {
+  syncing: boolean
+  auto_sync_seconds: number
+  documents: number
+  chunks: number
+  neo4j_entities: number | null
+  last_synced_at: string | null
+  last_trigger: string | null
+  last_error: string | null
+}
+
 export function AIAssistantPanel() {
-  const { page, appliedFilters, aiOpen, setAiOpen, aiContext, setAiContext, aiPendingPrompt, clearAiPendingPrompt } = useFilters()
+  const { page, appliedFilters, aiOpen, setAiOpen, aiContext, setAiContext, aiPendingPrompt, clearAiPendingPrompt, showToast } = useFilters()
   const [expanded, setExpanded] = useState(false)
   const [health, setHealth] = useState<ChatbotHealth | null>(null)
+  const [kbStatus, setKbStatus] = useState<KnowledgeStatus | null>(null)
+  const [syncingKb, setSyncingKb] = useState(false)
   const [messages, setMessages] = useState<ChatTurn[]>([])
   const [input, setInput] = useState('')
   const [busy, setBusy] = useState(false)
@@ -213,7 +227,34 @@ export function AIAssistantPanel() {
       .then((r) => r.json())
       .then((d) => setHealth(d as ChatbotHealth))
       .catch(() => setHealth(null))
+    fetch('/api/chatbot/knowledge/status')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => d && setKbStatus(d as KnowledgeStatus))
+      .catch(() => setKbStatus(null))
   }, [aiOpen])
+
+  const syncKnowledgeNow = async () => {
+    if (syncingKb) return
+    setSyncingKb(true)
+    try {
+      const res = await fetch('/api/chatbot/knowledge/reindex', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reason: 'manual_ai_panel' }),
+      })
+      const d = (await res.json()) as KnowledgeStatus
+      setKbStatus(d)
+      if (d.last_error) {
+        showToast(`Knowledge sync error: ${d.last_error}`)
+      } else {
+        showToast(`Knowledge synced · ${d.documents} docs · ${d.chunks} chunks${d.neo4j_entities != null ? ` · ${d.neo4j_entities} Neo4j nodes` : ''}`)
+      }
+    } catch (e) {
+      showToast(`Knowledge sync failed: ${e instanceof Error ? e.message : String(e)}`)
+    } finally {
+      setSyncingKb(false)
+    }
+  }
 
   useEffect(() => {
     if (scrollRef.current) {
@@ -419,12 +460,26 @@ export function AIAssistantPanel() {
           <span className={`pill ${llmReady ? 'blue' : 'amber'}`} title="Configured LLM model">
             <Bot size={11} /> {llmReady ? `${health?.dependencies?.litellm?.model ?? 'ready'}` : 'Grounded Mode'}
           </span>
+          <button
+            type="button"
+            className="pill gray"
+            style={{ cursor: syncingKb ? 'wait' : 'pointer', marginLeft: 'auto', border: 'none' }}
+            disabled={syncingKb}
+            onClick={() => void syncKnowledgeNow()}
+            title={
+              kbStatus
+                ? `Corpus: ${kbStatus.documents} docs · ${kbStatus.chunks} chunks · Auto-sync every ${kbStatus.auto_sync_seconds}s · Click to reindex docs & Neo4j now`
+                : 'Reindex docs & sync Neo4j Knowledge Graph without restarting container'
+            }
+          >
+            <RefreshCw size={10} /> {syncingKb ? 'Syncing…' : kbStatus ? `Sync Docs (${kbStatus.documents})` : 'Sync Docs'}
+          </button>
           <a
             href="http://localhost:7474"
             target="_blank"
             rel="noreferrer"
             className="pill gray"
-            style={{ textDecoration: 'none', marginLeft: 'auto' }}
+            style={{ textDecoration: 'none' }}
             title="Open Neo4j Browser to inspect Knowledge Graph"
           >
             Neo4j UI <ExternalLink size={10} />
