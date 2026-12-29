@@ -950,13 +950,23 @@ class DBWriter:
               AND date_trunc('hour', start_time)
                   + floor(extract(minute FROM start_time) / 15) * interval '15 min'
                   = ANY(%s::timestamp[])
+        ), top_err AS (
+            SELECT DISTINCT ON (bucket_time)
+                   bucket_time,
+                   COALESCE(carrier, '-') AS failed_carrier,
+                   COALESCE(result_code, '-') AS specific_error
+            FROM (
+                SELECT bucket_time, carrier, result_code, COUNT(*) AS err_cnt
+                FROM raw
+                WHERE result_code = ANY(%s)
+                GROUP BY bucket_time, carrier, result_code
+            ) ranked
+            ORDER BY bucket_time, err_cnt DESC, carrier ASC, result_code ASC
         ), agg AS (
             SELECT bucket_time,
                    COUNT(*)::integer AS calls_total,
                    COUNT(*) FILTER (WHERE result_code = ANY(%s))::integer AS calls_connected,
                    COUNT(*) FILTER (WHERE result_code = ANY(%s))::integer AS calls_failed,
-                   (ARRAY_AGG(carrier ORDER BY carrier) FILTER (WHERE result_code = ANY(%s)))[1] AS failed_carrier,
-                   (ARRAY_AGG(result_code ORDER BY result_code) FILTER (WHERE result_code = ANY(%s)))[1] AS specific_error,
                    COALESCE(ROUND(AVG(duration)::numeric, 2), 0.0) AS avg_duration,
                    COUNT(DISTINCT employee_id) FILTER (WHERE employee_id IS NOT NULL)::integer AS n_employees
             FROM raw GROUP BY bucket_time
@@ -965,10 +975,12 @@ class DBWriter:
             (bucket_time, calls_total, calls_connected, calls_failed, failed_carrier,
              specific_error, avg_duration, n_employees, is_imputed, created_at)
         SELECT r.bucket_time, COALESCE(a.calls_total, 0), COALESCE(a.calls_connected, 0),
-               COALESCE(a.calls_failed, 0), COALESCE(a.failed_carrier, '-'),
-               COALESCE(a.specific_error, '-'), COALESCE(a.avg_duration, 0.0),
+               COALESCE(a.calls_failed, 0), COALESCE(te.failed_carrier, '-'),
+               COALESCE(te.specific_error, '-'), COALESCE(a.avg_duration, 0.0),
                COALESCE(a.n_employees, 0), (a.bucket_time IS NULL), now()
-        FROM requested r LEFT JOIN agg a USING (bucket_time)
+        FROM requested r
+        LEFT JOIN agg a USING (bucket_time)
+        LEFT JOIN top_err te USING (bucket_time)
         ON CONFLICT (bucket_time) DO UPDATE SET
             calls_total = EXCLUDED.calls_total,
             calls_connected = EXCLUDED.calls_connected,
@@ -987,8 +999,8 @@ class DBWriter:
                 continue
             try:
                 with conn.cursor() as cur:
-                    args = (buckets, list(CONNECTED_RESULTS), list(TECHNICAL_FAILURE_RESULTS),
-                            list(TECHNICAL_FAILURE_RESULTS), list(TECHNICAL_FAILURE_RESULTS), buckets)
+                    args = (buckets, list(TECHNICAL_FAILURE_RESULTS), list(CONNECTED_RESULTS),
+                            list(TECHNICAL_FAILURE_RESULTS), buckets)
                     cur.execute(query, args)
                     cur.execute(
                         """

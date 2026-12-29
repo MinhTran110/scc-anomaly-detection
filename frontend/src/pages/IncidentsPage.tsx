@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react'
 import { Check, CheckCircle2, FileSearch, RotateCcw, ShieldAlert, Sparkles, XCircle } from 'lucide-react'
 import { apiFetch, formatShortTime, formatTimestamp } from '../api'
 import { DetailDrawer } from '../components/DetailDrawer'
+import { RootCauseCard } from '../components/RootCauseCard'
 import { useFilters } from '../context/FilterContext'
 import type { AnomalyRow, IncidentDetailData } from '../types'
 
@@ -231,6 +232,22 @@ export function IncidentsPage() {
             </div>
 
             <div className="callout">{detail.top_reason}</div>
+
+            <RootCauseCard
+              rootCause={detail.root_cause}
+              windowSummary={detail.window_summary}
+              timezone={prefs.timezone}
+              showCarrierBreakdown
+              onInspectCall={(callId) => {
+                const target = detail
+                setSelectedId(null)
+                drillToLogs({
+                  start: target.start_time ?? target.bucket_time,
+                  end: target.end_time ?? target.bucket_end,
+                  q: String(callId),
+                })
+              }}
+            />
 
             <div style={{ marginTop: 12, display: 'flex', gap: 8, flexWrap: 'wrap' }}>
               {detail.lifecycle_status === 'OPEN' && (

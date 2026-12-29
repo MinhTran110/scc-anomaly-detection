@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react'
 import { CheckCircle2, FileSearch, RefreshCw, ShieldAlert, Sparkles, XCircle, Zap } from 'lucide-react'
 import { apiFetch, buildFilterParams, formatShortTime, formatTimestamp } from '../api'
 import { DetailDrawer } from '../components/DetailDrawer'
+import { RootCauseCard } from '../components/RootCauseCard'
 import { useFilters } from '../context/FilterContext'
 import type { AnomalyRow, AnomalyWindowContextData, EarlyShadowOverviewData } from '../types'
 
@@ -458,6 +459,21 @@ export function AnomaliesPage() {
                     </span>
                   </div>
                 </div>
+
+                <RootCauseCard
+                  rootCause={contextData.root_cause}
+                  windowSummary={contextData.window_summary}
+                  timezone={prefs.timezone}
+                  onInspectCall={(callId) => {
+                    const target = selected
+                    setSelected(null)
+                    drillToLogs({
+                      start: target.bucket_time,
+                      end: target.bucket_end,
+                      q: String(callId),
+                    })
+                  }}
+                />
               </>
             ) : (
               <div className="muted" style={{ fontSize: 12 }}>15m window summary unavailable.</div>

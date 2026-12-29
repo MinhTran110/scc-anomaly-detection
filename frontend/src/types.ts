@@ -169,6 +169,24 @@ export interface AnomalyRow {
   }
 }
 
+export interface RootCauseAnalysis {
+  primary_layer:
+    | 'CARRIER_TRUNK'
+    | 'PBX_OR_SBC_UPSTREAM'
+    | 'PBX_OR_PIPELINE'
+    | 'BOT_OR_AUDIO_QUALITY'
+    | 'AGENT_SCOPED'
+    | 'CAMPAIGN_BURST'
+    | 'DIALER_PACING_OVERLOAD'
+    | 'MIXED_SYSTEM'
+  primary_entity: string
+  dominant_share_pct: number
+  confidence: 'HIGH' | 'MEDIUM' | 'LOW'
+  summary: string
+  recommended_action: string
+  trace_chain: string[]
+}
+
 export interface WindowForensicSummary {
   window_start: string
   window_end: string
@@ -177,6 +195,8 @@ export interface WindowForensicSummary {
   calls_connected: number
   technical_failures: number
   business_failures: number
+  short_calls_le_10s?: number
+  short_call_ratio_pct?: number
   asr_pct: number
   connection_rate_pct: number
   failure_rate_pct: number
@@ -198,6 +218,25 @@ export interface WindowForensicSummary {
     technical_failures: number
     asr_pct: number
   }>
+  employees?: Array<{
+    employee_id: number
+    employee_code: string
+    full_name: string
+    calls_total: number
+    technical_failures: number
+    asr_pct: number
+    avg_duration_s: number
+    short_call_ratio_pct: number
+  }>
+  sample_cdrs?: Array<{
+    call_id: number
+    start_time: string
+    carrier: string
+    result_code: string
+    duration: number
+    employee_id: number | null
+    campaign_id: number | null
+  }>
   shadow_signals: Array<{
     candidate_id: string
     entity_type: string
@@ -212,6 +251,7 @@ export interface WindowForensicSummary {
 
 export interface AnomalyWindowContextData extends AnomalyRow {
   window_summary: WindowForensicSummary
+  root_cause?: RootCauseAnalysis
   reviews: Array<{
     review_id: number
     incident_id: number
@@ -235,6 +275,7 @@ export interface IncidentDetailData extends AnomalyRow {
   bucket_end: string
   related_cdr_count: number
   window_summary?: WindowForensicSummary
+  root_cause?: RootCauseAnalysis
   member_anomalies?: AnomalyRow[]
   reviews: Array<{
     review_id: number

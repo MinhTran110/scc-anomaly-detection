@@ -42,6 +42,7 @@ try:
         CONNECTED_RESULTS,
         TECHNICAL_FAILURE_RESULTS,
     )
+    from anomaly_detection_python.root_cause import build_root_cause_analysis
 except ImportError:
     from adwin_drift import TimeConditionedADWIN
     from cdr_contract import validate_cdr
@@ -55,6 +56,7 @@ except ImportError:
         CONNECTED_RESULTS,
         TECHNICAL_FAILURE_RESULTS,
     )
+    from root_cause import build_root_cause_analysis
 
 
 CARRIERS = ("VIETTEL", "VNPT", "MOBIFONE")
@@ -1983,11 +1985,13 @@ class PipelineRuntime:
                 "detail": f"Episode closed ({ep['review_label']})",
             })
         timeline.sort(key=lambda t: str(t["timestamp"]))
+        ws = self._window_forensic_summary_sqlite(ep["start_time"], ep["end_time"])
         return {
             **ep,
             "bucket_end": ep["end_time"],
             "related_cdr_count": cdr_count,
-            "window_summary": self._window_forensic_summary_sqlite(ep["start_time"], ep["end_time"]),
+            "window_summary": ws,
+            "root_cause": build_root_cause_analysis(ep, ws),
             "member_anomalies": member_anomalies,
             "reviews": reviews,
             "timeline": timeline,
@@ -1996,7 +2000,7 @@ class PipelineRuntime:
     def _window_forensic_summary_sqlite(self, start_iso: str, end_iso: str) -> dict[str, Any]:
         with self._lock:
             rows = self._conn.execute(
-                "SELECT carrier, result_code, duration, employee_id, campaign_id FROM calls_stream WHERE start_time >= ? AND start_time < ?",
+                "SELECT call_id, start_time, carrier, result_code, duration, employee_id, campaign_id FROM calls_stream WHERE start_time >= ? AND start_time < ?",
                 (start_iso, end_iso),
             ).fetchall()
         total = len(rows)
@@ -2004,6 +2008,7 @@ class PipelineRuntime:
         connected = sum(1 for r in rows if r["result_code"] in CONNECTED_RESULTS)
         tech_fail = sum(1 for r in rows if r["result_code"] in TECHNICAL_FAILURE_RESULTS)
         biz_fail = sum(1 for r in rows if r["result_code"] in BUSINESS_FAILURE_RESULTS)
+        short_calls = sum(1 for r in rows if int(r["duration"] or 0) <= 10)
         avg_dur = round(sum(float(r["duration"] or 0) for r in rows) / total, 2) if total else 0.0
         agents = len({r["employee_id"] for r in rows if r["employee_id"] is not None})
         c_stats: dict[str, list[int]] = defaultdict(lambda: [0, 0, 0])
@@ -2031,6 +2036,27 @@ class PipelineRuntime:
             {"error_code": ec, "carrier": c, "count": cnt}
             for (ec, c), cnt in err_counts.most_common(10)
         ]
+        sorted_samples = sorted(
+            rows,
+            key=lambda r: (
+                r["result_code"] in TECHNICAL_FAILURE_RESULTS,
+                int(r["duration"] or 0) <= 10,
+                str(r["start_time"]),
+            ),
+            reverse=True,
+        )[:5]
+        sample_cdrs = [
+            {
+                "call_id": int(r["call_id"]),
+                "start_time": str(r["start_time"]),
+                "carrier": str(r["carrier"] or "UNKNOWN"),
+                "result_code": str(r["result_code"]),
+                "duration": int(r["duration"] or 0),
+                "employee_id": int(r["employee_id"]) if r["employee_id"] is not None else None,
+                "campaign_id": int(r["campaign_id"]) if r["campaign_id"] is not None else None,
+            }
+            for r in sorted_samples
+        ]
         return {
             "window_start": start_iso,
             "window_end": end_iso,
@@ -2039,6 +2065,8 @@ class PipelineRuntime:
             "calls_connected": connected,
             "technical_failures": tech_fail,
             "business_failures": biz_fail,
+            "short_calls_le_10s": short_calls,
+            "short_call_ratio_pct": round(100.0 * short_calls / total, 1) if total else 0.0,
             "asr_pct": round(100.0 * answered / total, 2) if total else 0.0,
             "connection_rate_pct": round(100.0 * connected / total, 2) if total else 0.0,
             "failure_rate_pct": round(100.0 * tech_fail / total, 2) if total else 0.0,
@@ -2047,6 +2075,8 @@ class PipelineRuntime:
             "carriers": carriers,
             "sip_errors": sip_errors,
             "campaigns": [],
+            "employees": [],
+            "sample_cdrs": sample_cdrs,
             "shadow_signals": [],
         }
 
@@ -2097,9 +2127,11 @@ class PipelineRuntime:
                 "reviewed_buckets": reviewed_buckets,
                 "member_incident_ids": mids,
             }
+        ws = self._window_forensic_summary_sqlite(item["bucket_time"], b_end)
         return {
             **item,
-            "window_summary": self._window_forensic_summary_sqlite(item["bucket_time"], b_end),
+            "window_summary": ws,
+            "root_cause": build_root_cause_analysis(item, ws),
             "reviews": reviews,
             "parent_episode": parent_episode,
         }

@@ -60,6 +60,7 @@ try:
         CONNECTED_RESULTS,
         TECHNICAL_FAILURE_RESULTS,
     )
+    from anomaly_detection_python.root_cause import build_root_cause_analysis
 except ImportError:
     from adwin_drift import TimeConditionedADWIN
     from cdr_contract import validate_cdr
@@ -80,6 +81,7 @@ except ImportError:
         CONNECTED_RESULTS,
         TECHNICAL_FAILURE_RESULTS,
     )
+    from root_cause import build_root_cause_analysis
 
 
 def _json_val(v: Any) -> Any:
@@ -1106,6 +1108,21 @@ class PostgresRuntimeAdapter:
                     (limit_buckets,),
                 )
                 rows = cur.fetchall()
+                bt_list = [r["bucket_time"] for r in rows]
+                top_err_by_bt: dict[Any, tuple[str, str]] = {}
+                if bt_list:
+                    cur.execute(
+                        """
+                        SELECT DISTINCT ON (bucket_time)
+                               bucket_time, carrier, error_code
+                        FROM public.call_timeseries_error_detail
+                        WHERE bucket_time = ANY(%s)
+                        ORDER BY bucket_time, calls_failed DESC, carrier ASC, error_code ASC
+                        """,
+                        (bt_list,),
+                    )
+                    for er in cur.fetchall():
+                        top_err_by_bt[er["bucket_time"]] = (str(er["carrier"]), str(er["error_code"]))
 
             with conn.cursor() as cur:
                 for row in rows:
@@ -1118,8 +1135,12 @@ class PostgresRuntimeAdapter:
                     avg_duration = float(row["avg_duration"] or 0.0)
                     error_rate = calls_failed / calls_total if calls_total > 0 else 0.0
                     conn_rate = calls_connected / calls_total if calls_total > 0 else 0.0
-                    failed_carrier = str(row["failed_carrier"] or "-")
-                    specific_error = str(row["specific_error"] or "-")
+                    dom_carrier, dom_error = top_err_by_bt.get(
+                        bt_dt,
+                        (str(row["failed_carrier"] or "-"), str(row["specific_error"] or "-")),
+                    )
+                    failed_carrier = dom_carrier
+                    specific_error = dom_error
 
                     prof = profiles.get(str(hour), {"mean": 180.0, "stddev": 25.0})
                     mu = float(prof["mean"])
@@ -1155,7 +1176,14 @@ class PostgresRuntimeAdapter:
                                 (incident_key, bucket_time, severity, detector_name, entity_type, entity_id,
                                  error_code, calls_total, calls_failed, error_rate, avg_duration, anomaly_score, top_reason)
                             VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                            ON CONFLICT (incident_key) DO NOTHING
+                            ON CONFLICT (incident_key) DO UPDATE SET
+                                calls_total = EXCLUDED.calls_total,
+                                calls_failed = EXCLUDED.calls_failed,
+                                error_rate = EXCLUDED.error_rate,
+                                avg_duration = EXCLUDED.avg_duration,
+                                anomaly_score = EXCLUDED.anomaly_score,
+                                top_reason = EXCLUDED.top_reason,
+                                updated_at = now()
                             """,
                             (key, bt_dt, sev, det, etype, eid, ecode, calls_total, calls_failed, round(error_rate, 6), avg_duration, score, reason),
                         )
@@ -1351,11 +1379,13 @@ class PostgresRuntimeAdapter:
                 "detail": f"Episode closed ({ep['review_label']})",
             })
         timeline.sort(key=lambda t: str(t["timestamp"]))
+        root_cause = build_root_cause_analysis(ep, window_summary)
         return {
             **ep,
             "bucket_end": ep["end_time"],
             "related_cdr_count": cdr_count,
             "window_summary": window_summary,
+            "root_cause": root_cause,
             "member_anomalies": member_anomalies,
             "reviews": reviews,
             "timeline": timeline,
@@ -1373,6 +1403,7 @@ class PostgresRuntimeAdapter:
                 COUNT(*) FILTER (WHERE result_code = ANY(%s))::int AS calls_connected,
                 COUNT(*) FILTER (WHERE result_code = ANY(%s))::int AS technical_failures,
                 COUNT(*) FILTER (WHERE result_code = ANY(%s))::int AS business_failures,
+                COUNT(*) FILTER (WHERE duration <= 10)::int AS short_calls_le_10s,
                 COALESCE(ROUND(AVG(duration)::numeric, 2), 0) AS avg_duration_s,
                 COUNT(DISTINCT employee_id)::int AS active_agents
             FROM public.calls_stream
@@ -1386,6 +1417,7 @@ class PostgresRuntimeAdapter:
         connected = int(s.get("calls_connected") or 0)
         tech_fail = int(s.get("technical_failures") or 0)
         biz_fail = int(s.get("business_failures") or 0)
+        short_calls = int(s.get("short_calls_le_10s") or 0)
 
         cur.execute(
             """
@@ -1467,6 +1499,71 @@ class PostgresRuntimeAdapter:
 
         cur.execute(
             """
+            SELECT
+                cs.employee_id,
+                COALESCE(e.employee_code, CONCAT('EMP', cs.employee_id)) AS employee_code,
+                COALESCE(e.full_name, CONCAT('Employee #', cs.employee_id)) AS full_name,
+                COUNT(*)::int AS calls_total,
+                COUNT(*) FILTER (WHERE cs.result_code = 'ANSWERED')::int AS calls_answered,
+                COUNT(*) FILTER (WHERE cs.result_code = ANY(%s))::int AS technical_failures,
+                COUNT(*) FILTER (WHERE cs.duration <= 10)::int AS short_calls,
+                COALESCE(ROUND(AVG(cs.duration)::numeric, 1), 0) AS avg_duration_s
+            FROM public.calls_stream cs
+            LEFT JOIN public.employees e ON e.employee_id = cs.employee_id
+            WHERE cs.start_time >= %s AND cs.start_time < %s
+              AND cs.employee_id IS NOT NULL
+            GROUP BY 1, 2, 3
+            ORDER BY calls_total DESC
+            LIMIT 5
+            """,
+            (tech_list, start_dt, end_dt),
+        )
+        employees = []
+        for r in cur.fetchall():
+            et = int(r["calls_total"] or 0)
+            ea = int(r["calls_answered"] or 0)
+            es = int(r["short_calls"] or 0)
+            employees.append({
+                "employee_id": int(r["employee_id"]),
+                "employee_code": str(r["employee_code"]),
+                "full_name": str(r["full_name"]),
+                "calls_total": et,
+                "technical_failures": int(r["technical_failures"] or 0),
+                "asr_pct": round(100.0 * ea / et, 1) if et else 0.0,
+                "avg_duration_s": float(r["avg_duration_s"] or 0.0),
+                "short_call_ratio_pct": round(100.0 * es / et, 1) if et else 0.0,
+            })
+
+        cur.execute(
+            """
+            SELECT call_id, start_time, COALESCE(carrier, 'UNKNOWN') AS carrier,
+                   result_code, COALESCE(duration, 0)::int AS duration,
+                   employee_id, campaign_id
+            FROM public.calls_stream
+            WHERE start_time >= %s AND start_time < %s
+            ORDER BY
+                (result_code = ANY(%s)) DESC,
+                (duration <= 10) DESC,
+                start_time DESC
+            LIMIT 5
+            """,
+            (start_dt, end_dt, tech_list),
+        )
+        sample_cdrs = [
+            {
+                "call_id": int(r["call_id"]),
+                "start_time": _fmt_utc(r["start_time"]),
+                "carrier": str(r["carrier"]),
+                "result_code": str(r["result_code"]),
+                "duration": int(r["duration"]),
+                "employee_id": int(r["employee_id"]) if r["employee_id"] is not None else None,
+                "campaign_id": int(r["campaign_id"]) if r["campaign_id"] is not None else None,
+            }
+            for r in cur.fetchall()
+        ]
+
+        cur.execute(
+            """
             SELECT candidate_id, entity_type, entity_id, metric, error_signature, state, first_detected_at, last_observed_at
             FROM public.detection_shadow_alerts
             WHERE first_detected_at < %s AND last_observed_at >= %s
@@ -1485,6 +1582,8 @@ class PostgresRuntimeAdapter:
             "calls_connected": connected,
             "technical_failures": tech_fail,
             "business_failures": biz_fail,
+            "short_calls_le_10s": short_calls,
+            "short_call_ratio_pct": round(100.0 * short_calls / total, 1) if total else 0.0,
             "asr_pct": round(100.0 * answered / total, 2) if total else 0.0,
             "connection_rate_pct": round(100.0 * connected / total, 2) if total else 0.0,
             "failure_rate_pct": round(100.0 * tech_fail / total, 2) if total else 0.0,
@@ -1493,6 +1592,8 @@ class PostgresRuntimeAdapter:
             "carriers": carriers,
             "sip_errors": sip_errors,
             "campaigns": campaigns,
+            "employees": employees,
+            "sample_cdrs": sample_cdrs,
             "shadow_signals": shadow_signals,
         }
 
@@ -1549,9 +1650,11 @@ class PostgresRuntimeAdapter:
                 "reviewed_buckets": reviewed_buckets,
                 "member_incident_ids": mids,
             }
+        root_cause = build_root_cause_analysis(item, window_summary)
         return {
             **item,
             "window_summary": window_summary,
+            "root_cause": root_cause,
             "reviews": reviews,
             "parent_episode": parent_episode,
         }

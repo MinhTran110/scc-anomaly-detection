@@ -288,6 +288,25 @@ BEGIN
             CROSS JOIN time_bounds mc
             WHERE (d.work_day + (s * interval '15 min')) <= mc.max_time
         ),
+        top_err AS (
+            SELECT DISTINCT ON (bucket_time)
+                bucket_time,
+                COALESCE(carrier, '-')     AS failed_carrier,
+                COALESCE(result_code, '-') AS specific_error
+            FROM (
+                SELECT
+                    date_trunc('hour', start_time)
+                    + floor(extract(minute FROM start_time) / 15) * interval '15 min' AS bucket_time,
+                    carrier,
+                    result_code,
+                    COUNT(*) AS err_cnt
+                FROM public.calls_stream
+                WHERE start_time IS NOT NULL AND end_time IS NOT NULL
+                  AND result_code IN ('503_CONGESTION', '500_SERVER_ERROR', '504_GATEWAY_TIMEOUT', '429_TOO_MANY_REQUESTS', '408_REQUEST_TIMEOUT')
+                GROUP BY 1, 2, 3
+            ) ranked
+            ORDER BY bucket_time, err_cnt DESC, carrier ASC, result_code ASC
+        ),
         call_agg AS (
             SELECT
                 date_trunc('hour', start_time) 
@@ -299,10 +318,6 @@ BEGIN
                 COUNT(call_id) FILTER (
                     WHERE result_code IN ('503_CONGESTION', '500_SERVER_ERROR', '504_GATEWAY_TIMEOUT', '429_TOO_MANY_REQUESTS', '408_REQUEST_TIMEOUT')
                 ) AS calls_failed,
-                (ARRAY_AGG(carrier ORDER BY (result_code IN ('503_CONGESTION', '500_SERVER_ERROR', '504_GATEWAY_TIMEOUT', '429_TOO_MANY_REQUESTS', '408_REQUEST_TIMEOUT')) DESC) 
-                 FILTER (WHERE result_code IN ('503_CONGESTION', '500_SERVER_ERROR', '504_GATEWAY_TIMEOUT', '429_TOO_MANY_REQUESTS', '408_REQUEST_TIMEOUT')))[1] AS failed_carrier,
-                (ARRAY_AGG(result_code ORDER BY (result_code IN ('503_CONGESTION', '500_SERVER_ERROR', '504_GATEWAY_TIMEOUT', '429_TOO_MANY_REQUESTS', '408_REQUEST_TIMEOUT')) DESC) 
-                 FILTER (WHERE result_code IN ('503_CONGESTION', '500_SERVER_ERROR', '504_GATEWAY_TIMEOUT', '429_TOO_MANY_REQUESTS', '408_REQUEST_TIMEOUT')))[1] AS specific_error,
                 ROUND(AVG(duration), 2) AS avg_duration,
                 COUNT(DISTINCT employee_id) FILTER (WHERE employee_id IS NOT NULL) AS n_employees
             FROM public.calls_stream
@@ -314,14 +329,15 @@ BEGIN
             COALESCE(ca.calls_total, 0)      AS calls_total,
             COALESCE(ca.calls_connected, 0)  AS calls_connected,
             COALESCE(ca.calls_failed, 0)     AS calls_failed,
-            COALESCE(ca.failed_carrier, '-') AS failed_carrier,
-            COALESCE(ca.specific_error, '-') AS specific_error,
+            COALESCE(te.failed_carrier, '-') AS failed_carrier,
+            COALESCE(te.specific_error, '-') AS specific_error,
             COALESCE(ca.avg_duration, 0.0)   AS avg_duration,
             COALESCE(ca.n_employees, 0)       AS n_employees,
             (ca.calls_total IS NULL)         AS is_imputed,
             now()                            AS created_at
         FROM buckets b
         LEFT JOIN call_agg ca ON b.bucket_time = ca.bucket_time
+        LEFT JOIN top_err te ON b.bucket_time = te.bucket_time
         ON CONFLICT (bucket_time) DO UPDATE SET
             calls_total     = EXCLUDED.calls_total,
             calls_connected = EXCLUDED.calls_connected,
