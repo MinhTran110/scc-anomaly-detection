@@ -1,15 +1,23 @@
 import React, { useEffect, useState } from 'react'
-import { FileSearch, RefreshCw, Zap } from 'lucide-react'
+import { FileSearch, RefreshCw, Sparkles, Zap } from 'lucide-react'
 import { apiFetch, buildFilterParams, formatTimestamp } from '../api'
 import { DetailDrawer } from '../components/DetailDrawer'
 import { useFilters } from '../context/FilterContext'
 import type { AnomalyRow, EarlyShadowOverviewData } from '../types'
 
+const SHADOW_LABELS: Record<string, string> = {
+  EARLY_1M_SHADOW: 'Fast SIP Burst (1m)',
+  EARLY_5M_SHADOW: 'Sustained Burst (5m)',
+  EARLY_15M_SHADOW: '15m Parity Check',
+  AD2_DYNAMIC: 'Adaptive Baseline (AD2)',
+  HST_RUNTIME_SHADOW: 'AI Pattern (HST)',
+}
+
 export function AnomaliesPage() {
-  const { appliedFilters, refreshTick, triggerRefresh, drillToLogs, prefs, showToast } = useFilters()
+  const { appliedFilters, refreshTick, triggerRefresh, drillToLogs, prefs, showToast, askAI } = useFilters()
   const [rows, setRows] = useState<AnomalyRow[]>([])
   const [earlyData, setEarlyData] = useState<EarlyShadowOverviewData | null>(null)
-  const [classTab, setClassTab] = useState<'All' | 'OFFICIAL_BASELINE' | 'SHADOW_ML' | 'UNCERTAIN' | 'EARLY_SHADOW'>('All')
+  const [classTab, setClassTab] = useState<'All' | 'OFFICIAL_BASELINE' | 'UNCERTAIN' | 'EARLY_SHADOW'>('All')
   const [earlyFilter, setEarlyFilter] = useState<string>('All')
   const [selected, setSelected] = useState<AnomalyRow | null>(null)
   const [scanBusy, setScanBusy] = useState(false)
@@ -65,29 +73,41 @@ export function AnomaliesPage() {
   return (
     <div>
       <div className="alert-banner info">
-        <b>Separation Contract:</b> Official P1.4 statistical baseline anomalies (15m SQL) are strictly separated from experimental <b>Early Streaming Shadow (1m / 5m / 15m)</b>, <b>AD2 Dynamic</b>, and <b>HST / ML Shadow</b> detections. Shadow signals are NOT confirmed production alerts.
+        <b>Separation Contract:</b> Official 15m SQL rule detections are strictly separated from shadow <b>Fast/Sustained SIP Burst (1m / 5m)</b>, <b>Adaptive Baseline (AD2)</b>, and <b>AI Pattern (HST)</b> signals. Shadow signals are NOT confirmed production alerts.
       </div>
 
-      {/* Live 1m / 5m / 15m Early Shadow Strip */}
+      {/* Live 1m / 5m Early & AI Signal Strip */}
       {earlyData && (
         <div className="kpi-grid-4" style={{ marginBottom: 14 }}>
-          <div className="kpi-card clickable" onClick={() => { setClassTab('EARLY_SHADOW'); setEarlyFilter('EARLY_1M_SHADOW') }}>
-            <div className="kpi-head"><span>Early 1m Signals (60s)</span><Zap size={13} className="c-amber" /></div>
+          <div
+            className="kpi-card clickable"
+            title="EARLY_1M_SHADOW · 60-second EventTimeAggregator burst detection"
+            onClick={() => { setClassTab('EARLY_SHADOW'); setEarlyFilter('EARLY_1M_SHADOW') }}
+          >
+            <div className="kpi-head"><span>Fast SIP Burst (1m)</span><Zap size={13} className="c-amber" /></div>
             <strong>{earlyData.summary.early_1m.total}</strong>
-            <small className="muted">{earlyData.summary.early_1m.open} open · Bytewax 1m contract</small>
+            <small className="muted">{earlyData.summary.early_1m.open} open · 60s early detection</small>
           </div>
-          <div className="kpi-card clickable" onClick={() => { setClassTab('EARLY_SHADOW'); setEarlyFilter('EARLY_5M_SHADOW') }}>
-            <div className="kpi-head"><span>Early 5m Signals (Persistence)</span><Zap size={13} className="c-blue" /></div>
+          <div
+            className="kpi-card clickable"
+            title="EARLY_5M_SHADOW · 5-minute persistence confirmation"
+            onClick={() => { setClassTab('EARLY_SHADOW'); setEarlyFilter('EARLY_5M_SHADOW') }}
+          >
+            <div className="kpi-head"><span>Sustained Burst (5m)</span><Zap size={13} className="c-blue" /></div>
             <strong>{earlyData.summary.early_5m.total}</strong>
             <small className="muted">{earlyData.summary.early_5m.open} open · 5m confirmation</small>
           </div>
-          <div className="kpi-card clickable" onClick={() => { setClassTab('EARLY_SHADOW'); setEarlyFilter('AD2_DYNAMIC') }}>
-            <div className="kpi-head"><span>AD2 Dynamic / HST Shadow</span></div>
+          <div
+            className="kpi-card clickable"
+            title="AD2_DYNAMIC (per-hour & per-carrier dynamic baseline) / HST_RUNTIME_SHADOW (streaming Half-Space Trees)"
+            onClick={() => { setClassTab('EARLY_SHADOW'); setEarlyFilter('AD2_DYNAMIC') }}
+          >
+            <div className="kpi-head"><span>Adaptive Baseline / AI Pattern</span></div>
             <strong>{earlyData.summary.ad2_dynamic.total} / {earlyData.summary.hst_shadow.total}</strong>
-            <small className="muted">Live AD2 ({earlyData.summary.ad2_dynamic.total}) · HST ({earlyData.summary.hst_shadow.total})</small>
+            <small className="muted">Adaptive AD2 ({earlyData.summary.ad2_dynamic.total}) · AI HST ({earlyData.summary.hst_shadow.total})</small>
           </div>
-          <div className="kpi-card">
-            <div className="kpi-head"><span>Shadow Eval Latency (P50 / P95)</span></div>
+          <div className="kpi-card" title="Median (P50) and 95th percentile evaluation time for the shadow pipeline">
+            <div className="kpi-head"><span>AI &amp; Early Eval Latency</span></div>
             <strong>{earlyData.latency.eval_p50_ms.toFixed(1)} ms</strong>
             <small className="muted">P95: {earlyData.latency.eval_p95_ms.toFixed(1)} ms · {earlyData.latency.sample_count} samples</small>
           </div>
@@ -96,17 +116,16 @@ export function AnomaliesPage() {
 
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10, marginBottom: 12 }}>
         <div className="tab-strip" style={{ marginBottom: 0 }}>
-          {(['All', 'OFFICIAL_BASELINE', 'SHADOW_ML', 'UNCERTAIN', 'EARLY_SHADOW'] as const).map((t) => (
+          {(['All', 'OFFICIAL_BASELINE', 'UNCERTAIN', 'EARLY_SHADOW'] as const).map((t) => (
             <button key={t} className={classTab === t ? 'tab-btn active' : 'tab-btn'} onClick={() => setClassTab(t)}>
               {t === 'All' && `All 15m (${rows.length})`}
-              {t === 'OFFICIAL_BASELINE' && `Official Baseline (${counts.official})`}
-              {t === 'SHADOW_ML' && `Shadow ML (${counts.shadow})`}
+              {t === 'OFFICIAL_BASELINE' && `Official Rule (15m) (${counts.official})`}
               {t === 'UNCERTAIN' && `Uncertain (${counts.uncertain})`}
-              {t === 'EARLY_SHADOW' && `Early 1m/5m & HST/AD2 (${counts.earlyTotal})`}
+              {t === 'EARLY_SHADOW' && `Early & AI Signals (${counts.earlyTotal})`}
             </button>
           ))}
         </div>
-        <button className="btn sm" disabled={scanBusy} onClick={triggerShadowScan} title="Re-run 1m/5m/15m Event-Time + AD2 + HST shadow scan on live PostgreSQL data">
+        <button className="btn sm" disabled={scanBusy} onClick={triggerShadowScan} title="Re-run 1m/5m/15m Early + Adaptive AD2 + AI HST scan on live PostgreSQL data">
           <RefreshCw size={12} /> {scanBusy ? 'Scanning...' : 'Run Shadow Scan'}
         </button>
       </div>
@@ -115,16 +134,16 @@ export function AnomaliesPage() {
         <section className="widget">
           <div className="widget-head">
             <div>
-              <h2>Early Detection (1m / 5m / 15m) &amp; Live Shadow Alerts (AD2 / HST)</h2>
-              <p className="muted">Persisted in canonical migration 008 tables (<code>detection_shadow_alerts</code>, <code>detection_shadow_state</code>, <code>detection_latency_samples</code>) · Strictly SHADOW_ONLY</p>
+              <h2>Early &amp; AI Signals (Fast 1m / 5m · Adaptive Baseline · AI Pattern)</h2>
+              <p className="muted">Persisted in PostgreSQL shadow tables · Strictly SHADOW_ONLY (offline IsolationForest benchmark kept in 08. ML &amp; Drift)</p>
             </div>
             <select value={earlyFilter} onChange={(e) => setEarlyFilter(e.target.value)}>
-              <option value="All">Source: All Shadow</option>
-              <option value="EARLY_1M_SHADOW">EARLY_1M_SHADOW (1 min)</option>
-              <option value="EARLY_5M_SHADOW">EARLY_5M_SHADOW (5 min)</option>
-              <option value="EARLY_15M_SHADOW">EARLY_15M_SHADOW (15 min parity)</option>
-              <option value="AD2_DYNAMIC">AD2_DYNAMIC (rolling temporal)</option>
-              <option value="HST_RUNTIME_SHADOW">HST_RUNTIME_SHADOW (prequential)</option>
+              <option value="All">Source: All Signals</option>
+              <option value="EARLY_1M_SHADOW">Fast SIP Burst (1m)</option>
+              <option value="EARLY_5M_SHADOW">Sustained Burst (5m)</option>
+              <option value="EARLY_15M_SHADOW">15m Parity Check</option>
+              <option value="AD2_DYNAMIC">Adaptive Baseline (AD2)</option>
+              <option value="HST_RUNTIME_SHADOW">AI Pattern (HST)</option>
             </select>
           </div>
           <div className="table-wrap">
@@ -148,8 +167,11 @@ export function AnomaliesPage() {
                     <tr key={al.alert_key}>
                       <td style={{ whiteSpace: 'nowrap' }}>{formatTimestamp(al.first_detected_at, prefs.timezone)}</td>
                       <td>
-                        <span className={`pill ${al.candidate_id.includes('1M') ? 'amber' : al.candidate_id.includes('5M') ? 'blue' : 'purple'}`}>
-                          {al.candidate_id}
+                        <span
+                          className={`pill ${al.candidate_id.includes('1M') ? 'amber' : al.candidate_id.includes('5M') ? 'blue' : 'purple'}`}
+                          title={al.candidate_id}
+                        >
+                          {SHADOW_LABELS[al.candidate_id] ?? al.candidate_id}
                         </span>
                       </td>
                       <td>
@@ -204,8 +226,11 @@ export function AnomaliesPage() {
                     <tr key={a.incident_id} className="clickable-row" onClick={() => setSelected(a)}>
                       <td>{formatTimestamp(a.bucket_time, prefs.timezone)}</td>
                       <td>
-                        <span className={`pill ${a.classification === 'OFFICIAL_BASELINE' ? 'blue' : a.classification === 'SHADOW_ML' ? 'purple' : 'amber'}`}>
-                          {a.classification}
+                        <span
+                          className={`pill ${a.classification === 'OFFICIAL_BASELINE' ? 'blue' : a.classification === 'SHADOW_ML' ? 'purple' : 'amber'}`}
+                          title={a.classification}
+                        >
+                          {a.classification === 'OFFICIAL_BASELINE' ? 'Official Rule (15m)' : a.classification === 'SHADOW_ML' ? 'AI Signal (Shadow)' : 'Uncertain'}
                         </span>
                       </td>
                       <td>
@@ -265,9 +290,29 @@ export function AnomaliesPage() {
             <div className="callout">{selected.top_reason}</div>
             <h3 style={{ marginTop: 16 }}>Raw Evidence Snapshot (JSON)</h3>
             <pre className="json-viewer">{JSON.stringify(selected.evidence, null, 2)}</pre>
-            <div style={{ marginTop: 16 }}>
+            <div style={{ marginTop: 16, display: 'flex', gap: 8, flexWrap: 'wrap' }}>
               <button
                 className="btn primary sm"
+                onClick={() => {
+                  const target = selected
+                  const carrier = target.entity_type === 'CARRIER' ? target.entity_id : undefined
+                  const errCode = target.error_code ?? undefined
+                  setSelected(null)
+                  askAI(
+                    `Phân tích bất thường #${target.incident_id} (${target.severity}, ${target.entity_type}: ${target.entity_id}, loại ${errCode ?? 'UNKNOWN'}, ${target.calls_total} cuộc gọi, tỷ lệ lỗi ${(target.error_rate * 100).toFixed(1)}%, score ${target.anomaly_score ?? 'n/a'}) lúc ${formatTimestamp(target.bucket_time, prefs.timezone)} và đề xuất hành động xử lý`,
+                    {
+                      incidentId: String(target.incident_id),
+                      carrier,
+                      errorCode: errCode,
+                      summary: `Anomaly #${target.incident_id} (${target.severity} · ${target.entity_id} · ${errCode ?? 'ANOMALY'})`,
+                    }
+                  )
+                }}
+              >
+                <Sparkles size={13} /> Investigate with AI
+              </button>
+              <button
+                className="btn sm"
                 onClick={() => {
                   const target = selected
                   setSelected(null)
