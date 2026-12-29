@@ -318,12 +318,12 @@ export function AnalyticsPage() {
 
   return (
     <div>
-      {/* Data Analyst Workbench Toolbar */}
+      {/* Analytics Scope & Granularity Toolbar */}
       <div className="widget" style={{ marginBottom: 14, padding: '10px 14px' }}>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-            <span className="muted" style={{ fontWeight: 600 }}>DA Workbench:</span>
-            <select value={campaignFilter} onChange={(e) => setCampaignFilter(e.target.value)} title="Filter DA workbench by Campaign">
+            <span className="muted" style={{ fontWeight: 600 }}>Analytics Scope:</span>
+            <select value={campaignFilter} onChange={(e) => setCampaignFilter(e.target.value)} title="Filter analytics by Campaign">
               <option value="All">Campaign: All</option>
               {(workbench?.campaign_rollup ?? []).map((c) => (
                 <option key={c.campaign_id} value={String(c.campaign_id)}>
@@ -387,13 +387,16 @@ export function AnalyticsPage() {
           </small>
         </div>
 
-        <div className="kpi-card">
-          <div className="kpi-head"><span>Short-Call Ratio (≤10s)</span></div>
+        <div
+          className="kpi-card"
+          title={`Calls lasting ≤10s (early SIP drops or immediate hangups). Duration percentiles — Median (P50): ${sc?.p50_duration_s ?? 0}s · P90: ${sc?.p90_duration_s ?? 0}s · P95: ${sc?.p95_duration_s ?? 0}s · Mean: ${sc?.mean_duration_s ?? 0}s`}
+        >
+          <div className="kpi-head"><span>Short Calls (≤10s)</span></div>
           <strong className={(sc?.short_call_ratio_pct ?? 0) >= 40 ? 'c-red' : (sc?.short_call_ratio_pct ?? 0) >= 25 ? 'c-amber' : 'c-blue'}>
             {(sc?.short_call_ratio_pct ?? 0).toFixed(1)}%
           </strong>
           <small className="muted">
-            P50: {sc?.p50_duration_s ?? 0}s · P90: {sc?.p90_duration_s ?? 0}s · P95: {sc?.p95_duration_s ?? 0}s
+            {(sc?.short_calls_le_10s ?? 0).toLocaleString()} calls · Median {sc?.p50_duration_s ?? 0}s · 90% ≤ {sc?.p90_duration_s ?? 0}s
           </small>
         </div>
       </div>
@@ -421,13 +424,13 @@ export function AnalyticsPage() {
           />
         </section>
 
-        {/* 2. Dedicated Power-BI-Style Golden Hours Analysis Panel */}
+        {/* 2. Dedicated Golden Hours Analysis Panel */}
         <section className="widget span-12">
           <div className="widget-head">
             <div>
-              <h2>Golden Hours Performance Matrix (Power BI Style)</h2>
+              <h2>Golden Hours Performance Matrix</h2>
               <p className="muted">
-                Composite Golden Score (ASR 45% + Connection 30% + ACD 15% − SIP Fail 50%) across all observed business hours — scales cleanly for any number of slots
+                Golden Score = 0.45×ASR + 0.30×Conn + 0.15×DurNorm − 0.50×SIP Fail · Top 3 (Score ≥ 45 &amp; Fail &lt; 8%) = GOLDEN · Fail ≥ 8% = AVOID
               </p>
             </div>
             <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
